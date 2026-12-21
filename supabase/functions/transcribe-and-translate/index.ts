@@ -265,6 +265,178 @@ function mapOpenRouterError(status: number, code: string, message: string, retry
   return makeProviderError(status, code, message || 'OpenRouter translation failed.', retryable);
 }
 
+// ---------------------------------------------------------------------------
+// Provider routing and failover (M7)
+// ---------------------------------------------------------------------------
+
+const DEFAULT_COOLDOWN_MS = 60_000; // 1 minute cooldown after a temporary failure
+const MAX_ATTEMPTS = 2; // primary + one fallback; never retry indefinitely
+
+interface Route {
+  name: string;
+  provider: string; // 'groq' | 'openrouter'
+  model?: string;
+  adapter: TranscriptionAdapter | TranslationAdapter;
+  cooldownUntil: number;
+  consecutiveFailures: number;
+}
+
+function nowMs(): number {
+  return Date.now();
+}
+
+function inCooldown(route: Route): boolean {
+  return route.cooldownUntil > nowMs();
+}
+
+function recordFailure(route: Route, err: ProviderError, cooldownMs: number = DEFAULT_COOLDOWN_MS): void {
+  route.consecutiveFailures += 1;
+  // Only temporary failures trigger a cooldown. Auth / invalid-request errors
+  // mark the route as failed but do not cooldown, so failover can still try a
+  // different route if one is configured.
+  if (err.retryable || err.status === 429 || err.status >= 500) {
+    route.cooldownUntil = nowMs() + cooldownMs;
+  }
+}
+
+function recordSuccess(route: Route): void {
+  route.consecutiveFailures = 0;
+  route.cooldownUntil = 0;
+}
+
+class ProviderRouter {
+  private routes: Route[];
+
+  constructor(routes: Route[]) {
+    this.routes = routes;
+  }
+
+  /** Pick the first available route not in cooldown, preferring earlier (primary) routes. */
+  selectRoute(): Route | null {
+    const available = this.routes.filter((r) => !inCooldown(r));
+    if (available.length === 0) return null;
+    // Prefer the route with the fewest consecutive failures among available,
+    # keeping primary order as the tie-breaker.
+    return available.sort((a, b) => a.consecutiveFailures - b.consecutiveFailures)[0];
+  }
+
+  /**
+   * Execute an operation across routes with failover.
+   * `invoke(route)` calls the adapter and returns its result.
+   * Returns { result, route } on success.
+   * On a non-retryable error from the last route, throws that error.
+   * On a retryable error from all routes, throws the last error.
+   */
+  async executeWithFailover(invoke: (route: Route) => Promise<unknown>): Promise<{ result: unknown; route: Route }> {
+    let lastErr: unknown = null;
+    let attempts = 0;
+
+    while (attempts < MAX_ATTEMPTS) {
+      const route = this.selectRoute();
+      if (!route) {
+        throw lastErr ?? makeProviderError(503, 'no_available_route', 'No provider route available (all in cooldown).', true);
+      }
+
+      attempts += 1;
+      try {
+        const result = await invoke(route);
+        recordSuccess(route);
+        return { result, route };
+      } catch (err) {
+        lastErr = err;
+        const providerErr = err as ProviderError;
+        recordFailure(route, providerErr);
+
+        // Non-retryable errors (auth, invalid request) should not be retried on
+        // the same route. If there is another route, failover to it; otherwise throw.
+        if (!providerErr.retryable && providerErr.status !== 429 && providerErr.status < 500) {
+          const hasAnother = this.routes.some((r) => r !== route && !inCooldown(r));
+          if (!hasAnother) throw err;
+        }
+        // Otherwise continue loop to try next available route.
+      }
+    }
+
+    throw lastErr ?? makeProviderError(503, 'failover_exhausted', 'All provider routes failed.', true);
+  }
+}
+
+// Build transcription routes from env (JSON) or defaults.
+function buildTranscriptionRoutes(): Route[] {
+  const envRoutes = Deno.env.get('TRANSCRIPTION_ROUTES');
+  if (envRoutes) {
+    try {
+      const parsed = JSON.parse(envRoutes) as Array<{ name: string; model: string }>;
+      return parsed.map((r) => ({
+        name: r.name,
+        provider: 'groq',
+        model: r.model,
+        adapter: new GroqTranscriptionAdapter(),
+        cooldownUntil: 0,
+        consecutiveFailures: 0,
+      }));
+    } catch {
+      // fall through to defaults
+    }
+  }
+  return [
+    {
+      name: 'groq-whisper-large-v3',
+      provider: 'groq',
+      model: 'whisper-large-v3',
+      adapter: new GroqTranscriptionAdapter(),
+      cooldownUntil: 0,
+      consecutiveFailures: 0,
+    },
+    {
+      name: 'groq-whisper-large-v3-turbo',
+      provider: 'groq',
+      model: 'whisper-large-v3-turbo',
+      adapter: new GroqTranscriptionAdapter(),
+      cooldownUntil: 0,
+      consecutiveFailures: 0,
+    },
+  ];
+}
+
+// Build translation routes from env (JSON) or defaults.
+function buildTranslationRoutes(): Route[] {
+  const envRoutes = Deno.env.get('TRANSLATION_ROUTES');
+  if (envRoutes) {
+    try {
+      const parsed = JSON.parse(envRoutes) as Array<{ name: string; model: string }>;
+      return parsed.map((r) => ({
+        name: r.name,
+        provider: 'openrouter',
+        model: r.model,
+        adapter: new OpenRouterTranslationAdapter(r.model),
+        cooldownUntil: 0,
+        consecutiveFailures: 0,
+      }));
+    } catch {
+      // fall through to defaults
+    }
+  }
+  return [
+    {
+      name: 'openrouter-llama-3.1-8b',
+      provider: 'openrouter',
+      model: 'meta-llama/llama-3.1-8b-instruct:free',
+      adapter: new OpenRouterTranslationAdapter(),
+      cooldownUntil: 0,
+      consecutiveFailures: 0,
+    },
+    {
+      name: 'openrouter-fallback',
+      provider: 'openrouter',
+      model: 'meta-llama/llama-3.1-70b-instruct',
+      adapter: new OpenRouterTranslationAdapter('meta-llama/llama-3.1-70b-instruct'),
+      cooldownUntil: 0,
+      consecutiveFailures: 0,
+    },
+  ];
+]
+
 
 // Helpers
 // ---------------------------------------------------------------------------
@@ -457,44 +629,71 @@ serve(async (req: Request) => {
   }
 
   try {
-    // M5: transcription via Groq Whisper-compatible adapter.
-    const transcriber = new GroqTranscriptionAdapter();
+    // M5/M7: transcription via provider router with failover.
+    const transcriptionRouter = new ProviderRouter(buildTranscriptionRoutes());
 
     const arrayBuffer = await audio.arrayBuffer();
     const buffer = new Uint8Array(arrayBuffer);
 
-    const transcription = await transcriber.transcribe({
+    const audioPayload = {
       buffer,
       mimeType: audio.type || 'audio/webm',
       fileName: audio.name || 'audio.webm',
-    });
+    };
 
+    const transcriptionResult = await transcriptionRouter.executeWithFailover((route) =>
+      (route.adapter as TranscriptionAdapter).transcribe(audioPayload),
+    );
+
+    const transcription = transcriptionResult.result as { text: string };
+    const transcriptionRoute = transcriptionResult.route as Route;
     const englishText = transcription.text;
 
-    // M6: translation via OpenRouter-compatible adapter.
+    logInfo(reqId, 'Transcription complete', {
+      provider: transcriptionRoute.provider,
+      route: transcriptionRoute.name,
+      model: transcriptionRoute.model,
+      charCount: englishText.length,
+    });
+
+    // M6/M7: translation via provider router with failover.
     // If translation fails, preserve the English transcript and signal failure
     // so the frontend can offer a retry without re-uploading audio.
     let romanTeluguText = '';
     let translationProvider = 'openrouter';
+    let translationRouteUsed: string | null = null;
     let translationError: string | null = null;
 
-    try {
-      const translator = new OpenRouterTranslationAdapter();
-      const translation = await translator.translate(englishText);
-      romanTeluguText = translation.text;
-      translationProvider = translator.name;
-    } catch (err) {
-      translationError = (err as Error).message;
-      logError(reqId, 'Translation failed; preserving English transcript', {
-        error: translationError,
-      });
+    if (englishText.trim()) {
+      const translationRouter = new ProviderRouter(buildTranslationRoutes());
+      try {
+        const translationResult = await translationRouter.executeWithFailover((route) =>
+          (route.adapter as TranslationAdapter).translate(englishText),
+        );
+        const translation = translationResult.result as { text: string };
+        const translationRoute = translationResult.route as Route;
+        romanTeluguText = translation.text;
+        translationProvider = translationRoute.provider;
+        translationRouteUsed = translationRoute.name;
+        logInfo(reqId, 'Translation complete', {
+          provider: translationRoute.provider,
+          route: translationRoute.name,
+          model: translationRoute.model,
+          charCount: romanTeluguText.length,
+        });
+      } catch (err) {
+        translationError = (err as Error).message;
+        logError(reqId, 'Translation failed; preserving English transcript', {
+          error: translationError,
+        });
+      }
     }
 
     return json({
       english_text: englishText,
       roman_telugu_text: romanTeluguText,
-      transcription_provider: transcriber.name,
-      translation_provider: translationError ? 'failed' : translationProvider,
+      transcription_provider: `${transcriptionRoute.provider}:${transcriptionRoute.name}`,
+      translation_provider: translationError ? 'failed' : `${translationProvider}:${translationRouteUsed || 'none'}`,
       translation_error: translationError || undefined,
     } as TranslationResult & { translation_error?: string });
   } catch (err) {

@@ -714,6 +714,32 @@ serve(async (req: Request) => {
       }
     }
 
+    // M10: Optional history write. Only when Supabase credentials are configured.
+    // History is opt-in; auth/retention rules must be decided before enabling
+    // for real users. Never store audio. A failed history write must not break
+    // the response returned to the user.
+    try {
+      const supabaseUrl = Deno.env.get('SUPABASE_URL');
+      const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
+      const historyEnabled = Deno.env.get('ENABLE_TRANSLATION_HISTORY') === 'true';
+      if (historyEnabled && supabaseUrl && serviceRoleKey && englishText.trim()) {
+        const supabase = createClient(supabaseUrl, serviceRoleKey);
+        await supabase.from('translation_history').insert([
+          {
+            english_text: englishText,
+            roman_telugu_text: romanTeluguText || null,
+            transcription_provider: transcriptionRoute
+              ? `${transcriptionRoute.provider}:${transcriptionRoute.name}`
+              : 'none (translate-only)',
+            translation_provider: translationError ? 'failed' : `${translationProvider}:${translationRouteUsed || 'none'}`,
+          },
+        ]);
+      }
+    } catch (err) {
+      // History is best-effort; never surface history errors to the user.
+      logError(reqId, 'History write skipped', { error: (err as Error).message });
+    }
+
     return json({
       english_text: englishText,
       roman_telugu_text: romanTeluguText,

@@ -606,55 +606,80 @@ serve(async (req: Request) => {
   }
 
   let audio: File | null = null;
-  try {
-    audio = await parseAudioFile(req);
-    logInfo(reqId, 'Audio received', {
-      size: audio.size,
-      type: audio.type,
-    });
+  let englishTextOnly: string | null = null;
 
-    // M4: server-side audio validation (type, size, best-effort duration).
-    const validation = validateAudio(audio);
-    if (!validation.valid) {
-      logInfo(reqId, 'Audio validation failed', { error: validation.error });
-      return jsonError(validation.error, 400, 'invalid_audio');
+  const contentType = req.headers.get('content-type') || '';
+
+  // Translate-only path (JSON body). Used for retrying translation without
+  // re-uploading audio. The frontend retains the English transcript in memory.
+  if (contentType.includes('application/json')) {
+    try {
+      const body = (await req.json()) as { english_text?: string };
+      englishTextOnly = (body.english_text || '').trim();
+      if (!englishTextOnly) {
+        return jsonError('english_text is required', 400, 'invalid_request');
+      }
+      logInfo(reqId, 'Translate-only request received', { charCount: englishTextOnly.length });
+    } catch {
+      return jsonError('Invalid JSON body', 400, 'invalid_request');
     }
-    logInfo(reqId, 'Audio validation passed', {
-      estimatedDurationSeconds: validation.estimatedDurationSeconds,
-    });
-  } catch (err) {
-    logError(reqId, 'Failed to parse audio', { error: (err as Error).message });
-    const providerErr = err as ProviderError;
-    return jsonError(providerErr.message || 'Invalid audio upload', providerErr.status || 400, providerErr.code || 'invalid_request');
+  } else {
+    try {
+      audio = await parseAudioFile(req);
+      logInfo(reqId, 'Audio received', {
+        size: audio.size,
+        type: audio.type,
+      });
+
+      // M4: server-side audio validation (type, size, best-effort duration).
+      const validation = validateAudio(audio);
+      if (!validation.valid) {
+        logInfo(reqId, 'Audio validation failed', { error: validation.error });
+        return jsonError(validation.error, 400, 'invalid_audio');
+      }
+      logInfo(reqId, 'Audio validation passed', {
+        estimatedDurationSeconds: validation.estimatedDurationSeconds,
+      });
+    } catch (err) {
+      logError(reqId, 'Failed to parse audio', { error: (err as Error).message });
+      const providerErr = err as ProviderError;
+      return jsonError(providerErr.message || 'Invalid audio upload', providerErr.status || 400, providerErr.code || 'invalid_request');
+    }
   }
 
   try {
     // M5/M7: transcription via provider router with failover.
-    const transcriptionRouter = new ProviderRouter(buildTranscriptionRoutes());
+    let englishText: string;
+    let transcriptionRoute: Route | null = null;
 
-    const arrayBuffer = await audio.arrayBuffer();
-    const buffer = new Uint8Array(arrayBuffer);
+    if (englishTextOnly) {
+      englishText = englishTextOnly;
+    } else {
+      const transcriptionRouter = new ProviderRouter(buildTranscriptionRoutes());
+      const arrayBuffer = await audio!.arrayBuffer();
+      const buffer = new Uint8Array(arrayBuffer);
 
-    const audioPayload = {
-      buffer,
-      mimeType: audio.type || 'audio/webm',
-      fileName: audio.name || 'audio.webm',
-    };
+      const audioPayload = {
+        buffer,
+        mimeType: audio!.type || 'audio/webm',
+        fileName: audio!.name || 'audio.webm',
+      };
 
-    const transcriptionResult = await transcriptionRouter.executeWithFailover((route) =>
-      (route.adapter as TranscriptionAdapter).transcribe(audioPayload),
-    );
+      const transcriptionResult = await transcriptionRouter.executeWithFailover((route) =>
+        (route.adapter as TranscriptionAdapter).transcribe(audioPayload),
+      );
 
-    const transcription = transcriptionResult.result as { text: string };
-    const transcriptionRoute = transcriptionResult.route as Route;
-    const englishText = transcription.text;
+      const transcription = transcriptionResult.result as { text: string };
+      transcriptionRoute = transcriptionResult.route as Route;
+      englishText = transcription.text;
 
-    logInfo(reqId, 'Transcription complete', {
-      provider: transcriptionRoute.provider,
-      route: transcriptionRoute.name,
-      model: transcriptionRoute.model,
-      charCount: englishText.length,
-    });
+      logInfo(reqId, 'Transcription complete', {
+        provider: transcriptionRoute.provider,
+        route: transcriptionRoute.name,
+        model: transcriptionRoute.model,
+        charCount: englishText.length,
+      });
+    }
 
     // M6/M7: translation via provider router with failover.
     // If translation fails, preserve the English transcript and signal failure
@@ -692,7 +717,7 @@ serve(async (req: Request) => {
     return json({
       english_text: englishText,
       roman_telugu_text: romanTeluguText,
-      transcription_provider: `${transcriptionRoute.provider}:${transcriptionRoute.name}`,
+      transcription_provider: transcriptionRoute ? `${transcriptionRoute.provider}:${transcriptionRoute.name}` : 'none (translate-only)',
       translation_provider: translationError ? 'failed' : `${translationProvider}:${translationRouteUsed || 'none'}`,
       translation_error: translationError || undefined,
     } as TranslationResult & { translation_error?: string });

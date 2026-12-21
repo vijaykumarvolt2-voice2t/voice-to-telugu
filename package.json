@@ -1,0 +1,19 @@
+{
+  "name": "voice-to-telugu",
+  "version": "0.1.0",
+  "description": "English voice to natural conversational Roman Telugu",
+  "private": true,
+  "scripts": {
+    "lint": "eslint frontend/ --ext .js || true",
+    "test": "jest --config frontend/jest.config.js",
+    "serve": "npx http-server frontend -p 8080 -c-1",
+    "prepare": "husky install"
+  },
+  "devDependencies": {
+    "eslint": "^8.57.0",
+    "jest": "^29.7.0",
+    "jest-environment-jsdom": "^29.7.0",
+    "http-server": "^14.1.1",
+    "husky": "^9.0.11"
+  }
+}

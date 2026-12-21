@@ -114,6 +114,75 @@ const NOT_IMPLEMENTED = (kind: string) => ({
 });
 
 // ---------------------------------------------------------------------------
+// Transcription adapter: Groq Whisper-compatible
+// Endpoint: https://api.groq.com/openai/v1/audio/transcriptions
+// ---------------------------------------------------------------------------
+
+class GroqTranscriptionAdapter implements TranscriptionAdapter {
+  name = 'groq';
+  private model = 'whisper-large-v3';
+
+  async transcribe(audio: {
+    buffer: Uint8Array;
+    mimeType: string;
+    fileName: string;
+  }): Promise<{ text: string }> {
+    const apiKey = Deno.env.get('GROQ_API_KEY');
+    if (!apiKey) {
+      throw makeProviderError(500, 'missing_credential', 'Groq API key not configured', false);
+    }
+
+    const formData = new FormData();
+    const blob = new Blob([audio.buffer], { type: audio.mimeType });
+    const file = new File([blob], audio.fileName, { type: audio.mimeType });
+    formData.append('file', file);
+    formData.append('model', this.model);
+    formData.append('language', 'en');
+    formData.append('response_format', 'json');
+
+    const res = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: formData,
+    });
+
+    if (!res.ok) {
+      const err = await parseProviderError(res);
+      throw mapGroqError(err.status, err.code, err.message, err.retryable);
+    }
+
+    const data = (await res.json()) as { text?: string };
+    if (!data.text || typeof data.text !== 'string') {
+      throw makeProviderError(502, 'invalid_response', 'Groq transcription returned no text', false);
+    }
+    return { text: data.text.trim() };
+  }
+}
+
+function mapGroqError(status: number, code: string, message: string, retryable: boolean): ProviderError {
+  // Authentication / invalid request errors are never retried.
+  if (status === 401 || status === 403) {
+    return makeProviderError(status, 'auth_error', 'Groq authentication failed. Check API key.', false);
+  }
+  if (status === 400) {
+    return makeProviderError(status, 'invalid_request', message || 'Groq rejected the request.', false);
+  }
+  if (status === 429) {
+    return makeProviderError(status, 'rate_limited', 'Groq rate limit exceeded.', true);
+  }
+  if (status >= 500) {
+    return makeProviderError(status, 'temporary_failure', 'Groq service temporarily unavailable.', true);
+  }
+  return makeProviderError(status, code, message || 'Groq transcription failed.', retryable);
+}
+
+// ---------------------------------------------------------------------------
+// Translation adapter: OpenRouter-compatible (implemented in M6)
+// ---------------------------------------------------------------------------
+
+
 // Helpers
 // ---------------------------------------------------------------------------
 
@@ -130,6 +199,30 @@ function jsonError(message: string, status: number, code = 'error') {
 
 function makeProviderError(status: number, code: string, message: string, retryable: boolean): ProviderError {
   return { status, code, message, retryable };
+}
+
+/** Parse a provider error response into a ProviderError. Never logs body content. */
+async function parseProviderError(res: Response): Promise<ProviderError> {
+  let body: { error?: { message?: string; type?: string; code?: string } } | string = {};
+  try {
+    body = (await res.json()) as { error?: { message?: string; type?: string; code?: string } };
+  } catch {
+    body = await res.text().catch(() => '');
+  }
+
+  const errObj = (body && typeof body === 'object' && !Array.isArray(body) && 'error' in body)
+    ? (body as { error?: { message?: string; type?: string; code?: string } }).error
+    : undefined;
+
+  const message = errObj?.message || (typeof body === 'string' ? body : '') || res.statusText;
+  const code = errObj?.code || errObj?.type || 'provider_error';
+
+  return {
+    status: res.status,
+    code,
+    message,
+    retryable: res.status === 429 || res.status >= 500,
+  };
 }
 
 function isRetryableProviderError(err: unknown): boolean {
@@ -281,17 +374,29 @@ serve(async (req: Request) => {
   }
 
   try {
-    // M4: audio validation happens here.
-    // M5: transcription adapter.
-    // M6: translation adapter.
-    // M7: routing/failover.
+    // M5: transcription via Groq Whisper-compatible adapter.
+    const transcriber = new GroqTranscriptionAdapter();
 
-    // Placeholder until providers are wired.
+    const arrayBuffer = await audio.arrayBuffer();
+    const buffer = new Uint8Array(arrayBuffer);
+
+    const transcription = await transcriber.transcribe({
+      buffer,
+      mimeType: audio.type || 'audio/webm',
+      fileName: audio.name || 'audio.webm',
+    });
+
+    const englishText = transcription.text;
+
+    // M6: translation via OpenRouter-compatible adapter (not yet implemented).
+    const romanTeluguText = '';
+    const translationProvider = 'pending';
+
     return json({
-      english_text: '',
-      roman_telugu_text: '',
-      transcription_provider: 'pending',
-      translation_provider: 'pending',
+      english_text: englishText,
+      roman_telugu_text: romanTeluguText,
+      transcription_provider: transcriber.name,
+      translation_provider,
     } as TranslationResult);
   } catch (err) {
     logError(reqId, 'Processing failed', { error: (err as Error).message });

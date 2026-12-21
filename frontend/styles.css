@@ -1,0 +1,160 @@
+/* Voice to Telugu - frontend styles */
+
+:root {
+  --bg: #f7f8fa;
+  --card: #ffffff;
+  --text: #1f2937;
+  --muted: #6b7280;
+  --border: #e5e7eb;
+  --primary: #2563eb;
+  --primaryHover: #1d4ed8;
+  --danger: #dc2626;
+  --success: #15803d;
+  --radius: 10px;
+  --shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
+  --maxWidth: 720px;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+html { font-size: 16px; }
+
+body {
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  line-height: 1.5;
+  min-height: 100vh;
+  padding: 1.25rem;
+}
+
+header {
+  max-width: var(--maxWidth);
+  margin: 0 auto 1.5rem;
+  text-align: center;
+}
+
+h1 { font-size: 1.75rem; margin-bottom: 0.25rem; letter-spacing: -0.01em; }
+header p { color: var(--muted); font-size: 1rem; }
+
+main { max-width: var(--maxWidth); margin: 0 auto; display: grid; gap: 1.25rem; }
+
+.card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 1.25rem 1.5rem;
+  box-shadow: var(--shadow);
+}
+
+.card h2 {
+  font-size: 1.1rem;
+  margin-bottom: 0.75rem;
+  color: var(--text);
+}
+
+.input-section .audio-controls {
+  display: flex;
+  gap: 0.75rem;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-bottom: 0.5rem;
+}
+
+button {
+  font: inherit;
+  cursor: pointer;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--text);
+  padding: 0.6rem 1rem;
+  border-radius: 6px;
+  transition: background 0.2s, border-color 0.2s;
+}
+
+button:hover { background: #f3f4f6; }
+button:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+
+#recordBtn { display: flex; align-items: center; gap: 0.5rem; }
+#recordBtn.recording {
+  background: var(--danger);
+  color: #fff;
+  border-color: var(--danger);
+}
+#recordBtn.recording:hover { background: #b91c1c; }
+#recordIcon { font-size: 1.25rem; }
+
+.btn-upload { padding: 0.6rem 1rem; }
+
+input[type="file"] { font-size: 0.95rem; }
+
+.hint { font-size: 0.875rem; color: var(--muted); margin-top: 0.25rem; }
+
+.status-row { display: flex; justify-content: space-between; gap: 0.5rem; margin-bottom: 0.5rem; font-size: 0.95rem; }
+.status-value { font-weight: 600; }
+
+.progress {
+  height: 8px;
+  background: #e5e7eb;
+  border-radius: 4px;
+  overflow: hidden;
+  margin-top: 0.5rem;
+}
+#progressBar {
+  height: 100%;
+  width: 0%;
+  background: var(--primary);
+  transition: width 0.3s ease;
+}
+
+.results-section .field { margin-bottom: 1rem; }
+.results-section label {
+  display: block;
+  font-size: 0.9rem;
+  font-weight: 600;
+  margin-bottom: 0.35rem;
+  color: var(--text);
+}
+.results-section textarea {
+  width: 100%;
+  font: inherit;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  resize: vertical;
+  font-size: 1rem;
+}
+.results-section textarea:focus { outline: 2px solid var(--primary); outline-offset: 1px; border-color: transparent; }
+
+.results-section .actions { display: flex; gap: 0.5rem; margin-top: 0.5rem; flex-wrap: wrap; }
+
+.btn-copy { background: #f3f4f6; border-color: #d1d5db; font-size: 0.875rem; padding: 0.4rem 0.75rem; }
+.btn-copy:hover { background: #e5e7eb; }
+.btn-copy.copied { background: #dcfce7; border-color: #86efac; color: var(--success); }
+
+#downloadBtn { background: var(--primary); color: #fff; border-color: var(--primary); }
+#downloadBtn:hover { background: var(--primaryHover); }
+#retryBtn { background: #f3f4f6; border-color: #d1d5db; font-size: 0.875rem; padding: 0.4rem 0.75rem; }
+
+.error-section {
+  border-color: #fecaca;
+  background: #fef2f2;
+}
+.error-section h2 { color: var(--danger); }
+#errorMessage { color: var(--danger); margin-bottom: 0.75rem; font-size: 0.95rem; }
+
+footer {
+  max-width: var(--maxWidth);
+  margin: 2rem auto 1rem;
+  text-align: center;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+@media (max-width: 480px) {
+  body { padding: 0.75rem; }
+  .card { padding: 1rem; }
+  .audio-controls { flex-direction: column; align-items: stretch; }
+  input[type="file"], .btn-upload { width: 100%; }
+  #recordBtn { justify-content: center; }
+}

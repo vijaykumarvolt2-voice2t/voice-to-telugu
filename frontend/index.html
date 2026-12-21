@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Voice to Telugu</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header>
+    <h1>Voice to Telugu</h1>
+    <p>Speak in English. Get natural conversational Telugu in English letters.</p>
+  </header>
+
+  <main>
+    <section class="card input-section">
+      <h2>1. Record or upload audio</h2>
+      <div class="audio-controls">
+        <button id="recordBtn" type="button" aria-pressed="false">
+          <span id="recordIcon">&#9203;</span>
+          <span id="recordLabel">Record</span>
+        </button>
+        <input type="file" id="fileInput" accept="audio/*" aria-label="Upload audio file" />
+        <label for="fileInput" class="btn-upload">Upload audio file</label>
+      </div>
+      <p id="audioHint" class="hint">Supports WAV, MP3, WebM, M4A. Max 10 MB.</p>
+    </section>
+
+    <section class="card status-section" aria-live="polite">
+      <h2>2. Processing</h2>
+      <div id="status">
+        <div class="status-row"><span class="status-label">Status:</span> <span id="statusText" class="status-value">Idle</span></div>
+        <div class="progress"><div id="progressBar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"></div></div>
+      </div>
+    </section>
+
+    <section class="card results-section" hidden>
+      <h2>3. Results</h2>
+
+      <div class="field">
+        <label for="englishText">English transcript</label>
+        <textarea id="englishText" rows="4" placeholder="English transcript will appear here..."></textarea>
+        <div class="actions">
+          <button type="button" class="btn-copy" data-target="englishText">Copy English</button>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="teluguText">Roman Telugu translation (English letters)</label>
+        <textarea id="teluguText" rows="5" placeholder="Roman Telugu translation will appear here..."></textarea>
+        <div class="actions">
+          <button type="button" class="btn-copy" data-target="teluguText">Copy Telugu</button>
+        </div>
+      </div>
+
+      <div class="actions">
+        <button type="button" id="downloadBtn">Download text (.txt)</button>
+        <button type="button" id="retryBtn" style="display:none;">Retry translation</button>
+      </div>
+    </section>
+
+    <section class="card error-section" hidden>
+      <h2>Error</h2>
+      <div id="errorMessage" role="alert"></div>
+      <button type="button" id="dismissError">Dismiss</button>
+    </section>
+  </main>
+
+  <footer>
+    <p>Voice to Telugu &mdash; audio is processed temporarily and never permanently stored.</p>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

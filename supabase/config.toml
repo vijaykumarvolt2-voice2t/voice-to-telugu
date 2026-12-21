@@ -1,0 +1,16 @@
+[project]
+id = ""
+name = "voice-to-telugu"
+
+[database]
+# Supabase Postgres connection is managed by the platform.
+
+[auth]
+# Authentication is a future decision (open decision in spec). Disabled by default.
+enabled = false
+
+[storage]
+enabled = false
+
+[edge_functions]
+prefix = "vt"

@@ -1,7 +1,5 @@
 /**
- * Voice to Telugu - Supabase Edge Function scaffold (M2/M3)
- *
- * Entry point: transcribe-and-translate
+ * Voice to Telugu - Supabase Edge Function: transcribe-and-translate
  *
  * Receives an audio file from the frontend, validates it, transcribes English
  * speech via a Whisper-compatible provider, translates the meaning into natural
@@ -15,61 +13,233 @@
 import { serve } from 'https://deno.land/std@0.224.0/http/server.ts';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
-const corsHeaders = {
+// CORS headers for browser-based frontend (GitHub Pages).
+const corsHeaders: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
   'Access-Control-Allow-Methods': 'POST, OPTIONS',
 };
 
-interface TranscribeTranslateRequest {
-  // audio is sent as multipart/form-data; handled below
-}
-
-interface Result {
+interface TranslationResult {
   english_text: string;
   roman_telugu_text: string;
   transcription_provider: string;
   translation_provider: string;
 }
 
+interface ProviderError {
+  status: number;
+  code: string;
+  message: string;
+  retryable: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Provider adapters (implemented in M5-M7). These are declared here so the
+// request flow foundation is complete before wiring real providers.
+// ---------------------------------------------------------------------------
+
+/** Transcription provider adapter interface. */
+interface TranscriptionAdapter {
+  name: string;
+  transcribe(audio: { buffer: Uint8Array; mimeType: string; fileName: string }): Promise<{ text: string }>;
+}
+
+/** Translation provider adapter interface. */
+interface TranslationAdapter {
+  name: string;
+  translate(englishText: string): Promise<{ text: string }>;
+}
+
+/** Placeholder adapters return a clear "not implemented" error until M5-M7. */
+const NOT_IMPLEMENTED = (kind: string) => ({
+  name: kind,
+  async run() {
+    throw makeProviderError(501, 'not_implemented', `${kind} provider not implemented yet`, false);
+  },
+});
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+function json(body: unknown, status = 200, headers: Record<string, string> = {}) {
+  return new Response(JSON.stringify(body), {
+    headers: { 'Content-Type': 'application/json', ...headers },
+    status,
+  });
+}
+
+function jsonError(message: string, status: number, code = 'error') {
+  return json({ error: message, code }, status);
+}
+
+function makeProviderError(status: number, code: string, message: string, retryable: boolean): ProviderError {
+  return { status, code, message, retryable };
+}
+
+function isRetryableProviderError(err: unknown): boolean {
+  if (err && typeof err === 'object' && 'retryable' in err) {
+    return Boolean((err as ProviderError).retryable);
+  }
+  return false;
+}
+
+// Generate a non-sensitive request id for tracing (never log audio content).
+function requestId(): string {
+  return crypto.randomUUID();
+}
+
+function logInfo(reqId: string, message: string, meta?: Record<string, unknown>) {
+  // Never log audio content or sensitive request data.
+  console.log(JSON.stringify({ level: 'info', reqId, message, ...meta }));
+}
+
+function logError(reqId: string, message: string, meta?: Record<string, unknown>) {
+  console.error(JSON.stringify({ level: 'error', reqId, message, ...meta }));
+}
+
+// Parse multipart/form-data and extract the 'audio' file.
+async function parseAudioFile(req: Request): Promise<File> {
+  const contentType = req.headers.get('content-type') || '';
+  const boundaryMatch = contentType.match(/boundary=([^\s;]+)/);
+  if (!boundaryMatch) {
+    throw makeProviderError(400, 'invalid_request', 'Missing multipart boundary', false);
+  }
+
+  const boundary = boundaryMatch[1];
+  const body = await req.arrayBuffer();
+  const chunks = parseMultipart(new Uint8Array(body), boundary);
+
+  const audioChunk = chunks.find((c) => c.name === 'audio');
+  if (!audioChunk) {
+    throw makeProviderError(400, 'invalid_request', 'No audio file part named "audio"', false);
+  }
+
+  return new File([audioChunk.data], audioChunk.fileName || 'audio.webm', {
+    type: audioChunk.mimeType || 'application/octet-stream',
+    lastModified: Date.now(),
+  });
+}
+
+interface MultipartPart {
+  name: string;
+  fileName: string;
+  mimeType: string;
+  data: Uint8Array;
+}
+
+function parseMultipart(data: Uint8Array, boundary: string): MultipartPart[] {
+  const boundaryBytes = new TextEncoder().encode(`--${boundary}`);
+  const parts: MultipartPart[] = [];
+  let idx = 0;
+
+  while (idx < data.length) {
+    const start = indexOf(data, boundaryBytes, idx);
+    if (start === -1) break;
+    idx = start + boundaryBytes.length;
+
+    // Skip CRLF after boundary.
+    if (data[idx] === 0x0d && data[idx + 1] === 0x0a) idx += 2;
+
+    const headerEnd = indexOf(data, new TextEncoder().encode('\r\n\r\n'), idx);
+    if (headerEnd === -1) break;
+
+    const headerText = new TextDecoder().decode(data.slice(idx, headerEnd));
+    idx = headerEnd + 4;
+
+    const nameMatch = headerText.match(/name="([^"]+)"/);
+    const fileNameMatch = headerText.match(/filename="([^"]*)"/);
+    const mimeMatch = headerText.match(/Content-Type:\s*([^\r]+)/);
+
+    const partStart = idx;
+    const nextBoundary = indexOf(data, boundaryBytes, idx);
+    if (nextBoundary === -1) break;
+
+    // Skip trailing CRLF before next boundary.
+    let partEnd = nextBoundary;
+    if (data[partEnd - 2] === 0x0d && data[partEnd - 1] === 0x0a) partEnd -= 2;
+
+    parts.push({
+      name: nameMatch ? nameMatch[1] : '',
+      fileName: fileNameMatch ? fileNameMatch[1] : '',
+      mimeType: mimeMatch ? mimeMatch[1].trim() : '',
+      data: data.slice(partStart, partEnd),
+    });
+
+    idx = nextBoundary + boundaryBytes.length;
+    if (idx + 2 <= data.length && data[idx] === 0x2d && data[idx + 1] === 0x2d) break;
+  }
+
+  return parts;
+}
+
+function indexOf(haystack: Uint8Array, needle: Uint8Array, from: number): number {
+  if (from < 0) from = 0;
+  for (let i = from; i <= haystack.length - needle.length; i++) {
+    let match = true;
+    for (let j = 0; j < needle.length; j++) {
+      if (haystack[i + j] !== needle[j]) { match = false; break; }
+    }
+    if (match) return i;
+  }
+  return -1;
+}
+
+// ---------------------------------------------------------------------------
+// Main handler
+// ---------------------------------------------------------------------------
+
 serve(async (req: Request) => {
-  // Handle CORS preflight
+  const reqId = requestId();
+  const startTime = Date.now();
+
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: corsHeaders });
   }
 
   if (req.method !== 'POST') {
-    return jsonError('Method not allowed', 405, corsHeaders);
+    logInfo(reqId, 'Method not allowed', { method: req.method });
+    return jsonError('Method not allowed', 405, 'method_not_allowed');
+  }
+
+  let audio: File | null = null;
+  try {
+    audio = await parseAudioFile(req);
+    logInfo(reqId, 'Audio received', {
+      size: audio.size,
+      type: audio.type,
+    });
+  } catch (err) {
+    logError(reqId, 'Failed to parse audio', { error: (err as Error).message });
+    const providerErr = err as ProviderError;
+    return jsonError(providerErr.message || 'Invalid audio upload', providerErr.status || 400, providerErr.code || 'invalid_request');
   }
 
   try {
-    // TODO M4/M5/M6/M7: parse multipart audio, validate, transcribe, translate.
-    const formData = await req.formData();
-    const audio = formData.get('audio') as File | null;
+    // M4: audio validation happens here.
+    // M5: transcription adapter.
+    // M6: translation adapter.
+    // M7: routing/failover.
 
-    if (!audio) {
-      return jsonError('No audio provided', 400, corsHeaders);
-    }
-
-    // Placeholder response until providers are wired (M5-M7).
-    return new Response(
-      JSON.stringify({
-        english_text: '',
-        roman_telugu_text: '',
-        transcription_provider: 'pending',
-        translation_provider: 'pending',
-      } as Result),
-      { headers: { ...corsHeaders, 'Content-Type': 'application/json' }, status: 200 },
-    );
+    // Placeholder until providers are wired.
+    return json({
+      english_text: '',
+      roman_telugu_text: '',
+      transcription_provider: 'pending',
+      translation_provider: 'pending',
+    } as TranslationResult);
   } catch (err) {
-    console.error('Edge function error:', (err as Error).message);
-    return jsonError('Internal server error', 500, corsHeaders);
+    logError(reqId, 'Processing failed', { error: (err as Error).message });
+    const providerErr = err as ProviderError;
+    return jsonError(
+      providerErr.message || 'Internal server error',
+      providerErr.status || 500,
+      providerErr.code || 'internal_error',
+    );
+  } finally {
+    // Audio held only in `audio` variable; no disk writes. GC reclaims it.
+    audio = null;
+    logInfo(reqId, 'Request complete', { durationMs: Date.now() - startTime });
   }
 });
-
-function jsonError(message: string, status: number, headers: Record<string, string>) {
-  return new Response(JSON.stringify({ error: message }), {
-    headers: { ...headers, 'Content-Type': 'application/json' },
-    status,
-  });
-}

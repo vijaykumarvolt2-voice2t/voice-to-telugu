@@ -93,6 +93,23 @@ Each milestone must be tested before moving to the next.
 4. Start the local dev server: `npm run serve`
 5. Copy `.env.example` to `.env` and fill in Supabase URL/anon key for local Edge Function testing.
 
+## Deployment
+
+1. Push the repository to GitHub.
+2. Enable GitHub Pages for the `frontend/` directory (or serve `frontend/index.html` from your host).
+3. In Supabase, create the Edge Function:
+   `supabase functions deploy transcribe-and-translate`
+4. Set Edge Function secrets (never in frontend):
+   - `GROQ_API_KEY`
+   - `OPENROUTER_API_KEY`
+   - `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` (only if enabling history)
+   - Optionally `ENABLE_TRANSLATION_HISTORY=true` to write translation history.
+5. Run `supabase schema.sql` in the Supabase SQL editor to create `translation_history` with RLS.
+6. Set the Edge Function URL in `frontend/index.html` (`data-edge-function-url`) or configure it at runtime:
+   `https://<project>.supabase.co/functions/v1/transcribe-and-translate`
+
+Review SQL before running it in Supabase. Authentication, history retention and access rules must be decided before enabling history for real users.
+
 ## Contributing
 
 Build one milestone at a time. Write and run tests for important functionality before marking a feature complete.

@@ -205,6 +205,140 @@
     }
   });
 
+  const processBtn = document.getElementById('processBtn');
+  const scriptEl = document.querySelector('script[data-edge-function-url]');
+  const edgeFunctionUrl = scriptEl ? scriptEl.getAttribute('data-edge-function-url') : '';
+
+  function setProcessingUI(processing) {
+    if (processBtn) processBtn.disabled = processing || !lastAudioBlob;
+    recordBtn.disabled = processing;
+    fileInput.disabled = processing || isRecording;
+    setProgress(processing ? 20 : 0);
+  }
+
+  function updateProcessButtonState() {
+    if (!processBtn) return;
+    processBtn.disabled = !lastAudioBlob || isRecording;
+  }
+
+  async function sendAudioForProcessing(blob) {
+    setProcessingUI(true);
+    hideError();
+    resultsSection.hidden = true;
+    setStatus('Sending audio to backend...');
+
+    const formData = new FormData();
+    formData.append('audio', blob);
+
+    let response;
+    try {
+      response = await fetch(edgeFunctionUrl, {
+        method: 'POST',
+        body: formData,
+      });
+    } catch (err) {
+      setProcessingUI(false);
+      showError('Network error. Could not reach the backend. Check your connection and the Edge Function URL.');
+      return;
+    }
+
+    setProcessingUI(false);
+    updateProcessButtonState();
+
+    if (!response.ok) {
+      let detail = '';
+      try {
+        const errBody = await response.json();
+        detail = errBody.error || errBody.message || '';
+      } catch {
+        detail = response.statusText;
+      }
+      showError(`Backend error (${response.status}): ${detail || 'Request failed.'}`);
+      return;
+    }
+
+    const data = await response.json();
+    handleProcessResult(data);
+  }
+
+  async function retryTranslation() {
+    const english = (englishText.value || '').trim();
+    if (!english) {
+      showError('No English transcript available to retry translation.');
+      return;
+    }
+    setProcessingUI(true);
+    hideError();
+    setStatus('Retrying translation...');
+
+    let response;
+    try {
+      response = await fetch(edgeFunctionUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ english_text: english }),
+      });
+    } catch (err) {
+      setProcessingUI(false);
+      showError('Network error during translation retry.');
+      return;
+    }
+
+    setProcessingUI(false);
+    if (!response.ok) {
+      let detail = '';
+      try {
+        const errBody = await response.json();
+        detail = errBody.error || errBody.message || '';
+      } catch {
+        detail = response.statusText;
+      }
+      showError(`Translation retry failed (${response.status}): ${detail || 'Request failed.'}`);
+      return;
+    }
+
+    const data = await response.json();
+    handleProcessResult(data);
+  }
+
+  function handleProcessResult(data) {
+    const english = data.english_text || '';
+    const telugu = data.roman_telugu_text || '';
+    const translationError = data.translation_error || null;
+
+    VoiceToTelugu.setProviders({
+      transcription: data.transcription_provider,
+      translation: data.translation_provider,
+    });
+    VoiceToTelugu.setResults(english, telugu);
+    VoiceToTelugu.showRetry(!!translationError);
+
+    if (translationError) {
+      setStatus('Transcription complete. Translation failed — you can retry translation.');
+      // Do not show a blocking error; English transcript is preserved.
+    } else {
+      setStatus('Complete');
+    }
+    updateProcessButtonState();
+  }
+
+  if (processBtn) {
+    processBtn.addEventListener('click', () => {
+      if (!lastAudioBlob) return;
+      sendAudioForProcessing(lastAudioBlob);
+    });
+  }
+
+  // Re-enable process button when audio becomes available.
+  const origFileChange = fileInput.onchange;
+  fileInput.addEventListener('change', () => {
+    setTimeout(updateProcessButtonState, 0);
+  });
+  recordBtn.addEventListener('click', () => {
+    // toggled inside handler; update state after a tick
+    setTimeout(updateProcessButtonState, 0);
+  });
+
   // ---- Copy to clipboard ----
   document.querySelectorAll('.btn-copy').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -246,9 +380,14 @@
 
   dismissError.addEventListener('click', hideError);
 
+  retryBtn.addEventListener('click', () => {
+    retryTranslation();
+  });
+
   // Expose for integration (M8)
   window.VoiceToTelugu = {
     getAudioBlob: () => lastAudioBlob,
+    getEnglishText: () => lastEnglishText,
     setStatus,
     setProgress,
     showError,
@@ -270,6 +409,7 @@
       retryBtn.style.display = show ? 'inline-block' : 'none';
     },
     CONFIG,
+    validateFile,
   };
 
 })();

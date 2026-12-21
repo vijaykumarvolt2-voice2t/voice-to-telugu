@@ -22,6 +22,7 @@
         </button>
         <input type="file" id="fileInput" accept="audio/*" aria-label="Upload audio file" />
         <label for="fileInput" class="btn-upload">Upload audio file</label>
+        <button id="processBtn" type="button" disabled>Process audio</button>
       </div>
       <p id="audioHint" class="hint">Supports WAV, MP3, WebM, M4A. Max 10 MB.</p>
     </section>
@@ -70,6 +71,6 @@
     <p>Voice to Telugu &mdash; audio is processed temporarily and never permanently stored.</p>
   </footer>
 
-  <script src="app.js"></script>
+  <script src="app.js" data-edge-function-url=""></script>
 </body>
 </html>

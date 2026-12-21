@@ -26,7 +26,6 @@
   let isRecording = false;
   let lastEnglishText = '';
   let lastTeluguText = '';
-  let lastProviders = {};
 
   // Configuration
   const CONFIG = {
@@ -89,6 +88,20 @@
     errorSection.hidden = true;
   }
 
+  function setResults(english, telugu) {
+    lastEnglishText = english || '';
+    lastTeluguText = telugu || '';
+    englishText.value = lastEnglishText;
+    teluguText.value = lastTeluguText;
+    showResults();
+    setStatus('Complete');
+    setProgress(100);
+  }
+
+  function showRetry(show) {
+    retryBtn.style.display = show ? 'inline-block' : 'none';
+  }
+
   // ---- Recording ----
   async function startRecording() {
     try {
@@ -97,7 +110,9 @@
       audioChunks = [];
 
       mediaRecorder.ondataavailable = (event) => {
-        if (event.data.size > 0) audioChunks.push(event.data);
+        if (event.data.size > 0) {
+          audioChunks.push(event.data);
+        }
       };
 
       mediaRecorder.onstop = () => {
@@ -145,22 +160,14 @@
 
   // ---- File validation ----
   function validateFile(file) {
-    if (!file) return { valid: false, error: 'No file selected.' };
+    if (!file) {
+      return { valid: false, error: 'No file selected.' };
+    }
     if (!CONFIG.allowedTypes.includes(file.type) && !file.type.startsWith('audio/')) {
       return { valid: false, error: 'Unsupported file type. Please upload an audio file (WAV, MP3, WebM, M4A).' };
     }
     if (file.size > CONFIG.maxFileSizeBytes) {
       return { valid: false, error: 'File too large. Maximum size is 10 MB.' };
-    }
-    return { valid: true, error: null };
-  }
-
-  // ---- Audio blob validation (size) ----
-  function validateBlob(blob) {
-    if (!blob) return { valid: false, error: 'No audio available.' };
-    if (blob.size === 0) return { valid: false, error: 'Audio is empty.' };
-    if (blob.size > CONFIG.maxFileSizeBytes) {
-      return { valid: false, error: 'Audio too large. Maximum size is 10 MB.' };
     }
     return { valid: true, error: null };
   }
@@ -210,14 +217,18 @@
   const edgeFunctionUrl = scriptEl ? scriptEl.getAttribute('data-edge-function-url') : '';
 
   function setProcessingUI(processing) {
-    if (processBtn) processBtn.disabled = processing || !lastAudioBlob;
+    if (processBtn) {
+      processBtn.disabled = processing || !lastAudioBlob;
+    }
     recordBtn.disabled = processing;
     fileInput.disabled = processing || isRecording;
     setProgress(processing ? 20 : 0);
   }
 
   function updateProcessButtonState() {
-    if (!processBtn) return;
+    if (!processBtn) {
+      return;
+    }
     processBtn.disabled = !lastAudioBlob || isRecording;
   }
 
@@ -306,12 +317,8 @@
     const telugu = data.roman_telugu_text || '';
     const translationError = data.translation_error || null;
 
-    VoiceToTelugu.setProviders({
-      transcription: data.transcription_provider,
-      translation: data.translation_provider,
-    });
-    VoiceToTelugu.setResults(english, telugu);
-    VoiceToTelugu.showRetry(!!translationError);
+    setResults(english, telugu);
+    showRetry(!!translationError);
 
     if (translationError) {
       setStatus('Transcription complete. Translation failed — you can retry translation.');
@@ -324,13 +331,14 @@
 
   if (processBtn) {
     processBtn.addEventListener('click', () => {
-      if (!lastAudioBlob) return;
+      if (!lastAudioBlob) {
+        return;
+      }
       sendAudioForProcessing(lastAudioBlob);
     });
   }
 
   // Re-enable process button when audio becomes available.
-  const origFileChange = fileInput.onchange;
   fileInput.addEventListener('change', () => {
     setTimeout(updateProcessButtonState, 0);
   });
@@ -345,7 +353,9 @@
       const targetId = btn.getAttribute('data-target');
       const textarea = document.getElementById(targetId);
       const text = textarea.value.trim();
-      if (!text) return;
+      if (!text) {
+        return;
+      }
       navigator.clipboard.writeText(text).then(() => {
         btn.classList.add('copied');
         btn.textContent = 'Copied!';
@@ -361,7 +371,9 @@
   downloadBtn.addEventListener('click', () => {
     const english = englishText.value.trim();
     const telugu = teluguText.value.trim();
-    if (!english && !telugu) return;
+    if (!english && !telugu) {
+      return;
+    }
     const content =
       'Voice to Telugu Results\n' +
       '========================\n\n' +
@@ -401,9 +413,6 @@
       showResults();
       setStatus('Complete');
       setProgress(100);
-    },
-    setProviders: (providers) => {
-      lastProviders = providers || {};
     },
     showRetry: (show) => {
       retryBtn.style.display = show ? 'inline-block' : 'none';

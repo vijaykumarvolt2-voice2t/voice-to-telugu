@@ -35,6 +35,60 @@ interface ProviderError {
 }
 
 // ---------------------------------------------------------------------------
+// Audio validation (server-side). Audio is held in memory only.
+// ---------------------------------------------------------------------------
+
+const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB
+const MAX_DURATION_SECONDS = 300; // 5 minutes
+const ALLOWED_AUDIO_TYPES = new Set([
+  'audio/wav',
+  'audio/wave',
+  'audio/x-wav',
+  'audio/mpeg',
+  'audio/mp3',
+  'audio/webm',
+  'audio/mp4',
+  'audio/m4a',
+  'audio/ogg',
+  'audio/x-m4a',
+]);
+
+// Conservative estimated bitrates (bps) used only to bound duration when the
+// container cannot be decoded server-side. Exact duration requires ffmpeg and
+// is deferred to a later milestone; size is the hard gate.
+const ESTIMATED_BITRATE_BPS = 64_000;
+
+interface AudioValidation {
+  valid: boolean;
+  error?: string;
+  estimatedDurationSeconds?: number;
+}
+
+function validateAudio(file: File): AudioValidation {
+  if (!file) return { valid: false, error: 'No audio provided.' };
+  if (file.size === 0) return { valid: false, error: 'Audio is empty.' };
+  if (file.size > MAX_FILE_SIZE_BYTES) {
+    return { valid: false, error: 'Audio too large. Maximum size is 10 MB.' };
+  }
+  const type = (file.type || '').toLowerCase();
+  if (!ALLOWED_AUDIO_TYPES.has(type) && !type.startsWith('audio/')) {
+    return { valid: false, error: 'Unsupported audio type. Use WAV, MP3, WebM or M4A.' };
+  }
+
+  // Best-effort duration estimate from size; never the sole gate.
+  const estimatedDurationSeconds = file.size * 8 / ESTIMATED_BITRATE_BPS;
+  if (estimatedDurationSeconds > MAX_DURATION_SECONDS) {
+    return {
+      valid: false,
+      error: `Audio is likely too long (estimated ${Math.round(estimatedDurationSeconds)}s). Maximum is ${MAX_DURATION_SECONDS} seconds.`,
+      estimatedDurationSeconds,
+    };
+  }
+
+  return { valid: true, estimatedDurationSeconds };
+}
+
+// ---------------------------------------------------------------------------
 // Provider adapters (implemented in M5-M7). These are declared here so the
 // request flow foundation is complete before wiring real providers.
 // ---------------------------------------------------------------------------
@@ -209,6 +263,16 @@ serve(async (req: Request) => {
     logInfo(reqId, 'Audio received', {
       size: audio.size,
       type: audio.type,
+    });
+
+    // M4: server-side audio validation (type, size, best-effort duration).
+    const validation = validateAudio(audio);
+    if (!validation.valid) {
+      logInfo(reqId, 'Audio validation failed', { error: validation.error });
+      return jsonError(validation.error, 400, 'invalid_audio');
+    }
+    logInfo(reqId, 'Audio validation passed', {
+      estimatedDurationSeconds: validation.estimatedDurationSeconds,
     });
   } catch (err) {
     logError(reqId, 'Failed to parse audio', { error: (err as Error).message });

@@ -36,6 +36,32 @@
     edgeFunctionUrl: '', // set at runtime from data attribute or env
   };
 
+  // ---- Duration detection helper ----
+  function detectDuration(file) {
+    return new Promise((resolve) => {
+      const url = URL.createObjectURL(file);
+      const audio = new Audio();
+      const cleanup = () => {
+        URL.revokeObjectURL(url);
+        audio.removeEventListener('loadedmetadata', onMetadata);
+        audio.removeEventListener('error', onError);
+      };
+      const onMetadata = () => {
+        cleanup();
+        resolve(audio.duration || 0);
+      };
+      const onError = () => {
+        cleanup();
+        resolve(null); // unknown duration
+      };
+      audio.addEventListener('loadedmetadata', onMetadata, { once: true });
+      audio.addEventListener('error', onError, { once: true });
+      audio.preload = 'metadata';
+      // Must be set after listeners are attached.
+      audio.src = url;
+    });
+  }
+
   // ---- Status helpers ----
   function setStatus(text) {
     statusText.textContent = text;
@@ -148,6 +174,21 @@
       fileInput.value = '';
       return;
     }
+
+    // Duration check (best-effort; server also validates).
+    let durationSeconds = null;
+    try {
+      durationSeconds = await detectDuration(file);
+    } catch (err) {
+      durationSeconds = null;
+    }
+
+    if (durationSeconds !== null && durationSeconds > CONFIG.maxDurationSeconds) {
+      showError(`Audio is too long (${Math.round(durationSeconds)}s). Maximum is ${CONFIG.maxDurationSeconds} seconds.`);
+      fileInput.value = '';
+      return;
+    }
+
     hideError();
     lastAudioBlob = file;
     setStatus('File selected. Ready to process.');

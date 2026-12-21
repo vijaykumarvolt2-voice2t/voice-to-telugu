@@ -25,6 +25,7 @@ interface TranslationResult {
   roman_telugu_text: string;
   transcription_provider: string;
   translation_provider: string;
+  translation_error?: string;
 }
 
 interface ProviderError {
@@ -179,8 +180,90 @@ function mapGroqError(status: number, code: string, message: string, retryable: 
 }
 
 // ---------------------------------------------------------------------------
-// Translation adapter: OpenRouter-compatible (implemented in M6)
+// Translation adapter: OpenRouter-compatible
+// Endpoint: https://openrouter.ai/api/v1/chat/completions
+// Produces natural conversational Telugu written in English letters (Roman Telugu).
 // ---------------------------------------------------------------------------
+
+const ROMAN_TELUGU_SYSTEM_PROMPT = `You translate English into natural, conversational Telugu written ONLY in English letters (Roman Telugu / Telugu romanization).
+
+Rules:
+- Communicate the original meaning naturally. Do NOT do rigid word-for-word translation.
+- Write Telugu using English letters only. Never use Telugu script.
+- Preserve names, numbers and important details exactly.
+- Use everyday conversational phrasing a Telugu speaker would actually use.
+- Handle short and long sentences; keep tone informal and natural.
+- If the input is empty or meaningless, return an empty string.
+- Output ONLY the Roman Telugu translation, with no explanation, no labels, no quotation marks.`;
+
+class OpenRouterTranslationAdapter implements TranslationAdapter {
+  name = 'openrouter';
+  private model: string;
+
+  constructor(model = 'meta-llama/llama-3.1-8b-instruct:free') {
+    this.model = model;
+  }
+
+  async translate(englishText: string): Promise<{ text: string }> {
+    if (!englishText || !englishText.trim()) {
+      return { text: '' };
+    }
+
+    const apiKey = Deno.env.get('OPENROUTER_API_KEY');
+    if (!apiKey) {
+      throw makeProviderError(500, 'missing_credential', 'OpenRouter API key not configured', false);
+    }
+
+    const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+        'HTTP-Referer': 'https://github.com/voice-to-telugu',
+        'X-Title': 'Voice to Telugu',
+      },
+      body: JSON.stringify({
+        model: this.model,
+        messages: [
+          { role: 'system', content: ROMAN_TELUGU_SYSTEM_PROMPT },
+          { role: 'user', content: englishText.trim() },
+        ],
+        temperature: 0.4,
+        max_tokens: 600,
+      }),
+    });
+
+    if (!res.ok) {
+      const err = await parseProviderError(res);
+      throw mapOpenRouterError(err.status, err.code, err.message, err.retryable);
+    }
+
+    const data = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    const content = data.choices?.[0]?.message?.content;
+    if (content === undefined || content === null) {
+      throw makeProviderError(502, 'invalid_response', 'OpenRouter returned no translation', false);
+    }
+    return { text: content.trim() };
+  }
+}
+
+function mapOpenRouterError(status: number, code: string, message: string, retryable: boolean): ProviderError {
+  if (status === 401 || status === 403) {
+    return makeProviderError(status, 'auth_error', 'OpenRouter authentication failed. Check API key.', false);
+  }
+  if (status === 400) {
+    return makeProviderError(status, 'invalid_request', message || 'OpenRouter rejected the request.', false);
+  }
+  if (status === 429) {
+    return makeProviderError(status, 'rate_limited', 'OpenRouter rate limit exceeded.', true);
+  }
+  if (status >= 500) {
+    return makeProviderError(status, 'temporary_failure', 'OpenRouter service temporarily unavailable.', true);
+  }
+  return makeProviderError(status, code, message || 'OpenRouter translation failed.', retryable);
+}
 
 
 // Helpers
@@ -388,16 +471,32 @@ serve(async (req: Request) => {
 
     const englishText = transcription.text;
 
-    // M6: translation via OpenRouter-compatible adapter (not yet implemented).
-    const romanTeluguText = '';
-    const translationProvider = 'pending';
+    // M6: translation via OpenRouter-compatible adapter.
+    // If translation fails, preserve the English transcript and signal failure
+    // so the frontend can offer a retry without re-uploading audio.
+    let romanTeluguText = '';
+    let translationProvider = 'openrouter';
+    let translationError: string | null = null;
+
+    try {
+      const translator = new OpenRouterTranslationAdapter();
+      const translation = await translator.translate(englishText);
+      romanTeluguText = translation.text;
+      translationProvider = translator.name;
+    } catch (err) {
+      translationError = (err as Error).message;
+      logError(reqId, 'Translation failed; preserving English transcript', {
+        error: translationError,
+      });
+    }
 
     return json({
       english_text: englishText,
       roman_telugu_text: romanTeluguText,
       transcription_provider: transcriber.name,
-      translation_provider,
-    } as TranslationResult);
+      translation_provider: translationError ? 'failed' : translationProvider,
+      translation_error: translationError || undefined,
+    } as TranslationResult & { translation_error?: string });
   } catch (err) {
     logError(reqId, 'Processing failed', { error: (err as Error).message });
     const providerErr = err as ProviderError;

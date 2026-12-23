@@ -1,9 +1,18 @@
-describe('Cloudflare Turnstile verification', () => {
+describe('Cloudflare Turnstile integration', () => {
+  const SITE_KEY = '0x4AAAAAAGtestProductionSiteKey';
+  const EDGE_FUNCTION_URL = 'https://example.supabase.co/functions/v1/transcribe-and-translate';
+
   let fetchMock;
-  let turnstileMock;
+  let turnstile;
+  let rendered;
+  let executed;
+  let resets;
+  let removed;
   let realAudio;
   let realCreateObjectURL;
   let realRevokeObjectURL;
+
+  const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
   function setupDOM() {
     document.body.innerHTML = `
@@ -14,6 +23,8 @@ describe('Cloudflare Turnstile verification', () => {
       <input type="file" id="fileInput" accept="audio/*" />
       <button id="processBtn" type="button" disabled>Process audio</button>
       <span id="statusText">Idle</span>
+      <div id="recordingTimer">00:00</div>
+      <span id="recordingStatus">Idle</span>
       <div id="progressBar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"></div>
       <section class="results-section" hidden>
         <textarea id="englishText"></textarea>
@@ -27,8 +38,44 @@ describe('Cloudflare Turnstile verification', () => {
         <div id="errorMessage" role="alert"></div>
         <button type="button" id="dismissError">Dismiss</button>
       </section>
-      <script src="app.js" data-edge-function-url="https://example.supabase.co/functions/v1/transcribe-and-translate" data-turnstile-site-key="0x4AAAAAAGtestProductionSiteKey"></script>
+      <script src="app.js" data-edge-function-url="${EDGE_FUNCTION_URL}" data-turnstile-site-key="${SITE_KEY}"></script>
     `;
+  }
+
+  function createTurnstileMock() {
+    rendered = [];
+    executed = [];
+    resets = [];
+    removed = [];
+    let nextId = 0;
+
+    turnstile = {
+      render: jest.fn((containerId, options) => {
+        const id = `widget-${++nextId}`;
+        rendered.push({ id, containerId, options });
+        return id;
+      }),
+      execute: jest.fn((widgetId) => {
+        executed.push(widgetId);
+        // The token must come from the callback, not from this promise.
+        return Promise.resolve(undefined);
+      }),
+      reset: jest.fn((widgetId) => {
+        resets.push(widgetId);
+      }),
+      remove: jest.fn((widgetId) => {
+        removed.push(widgetId);
+      }),
+    };
+    window.turnstile = turnstile;
+  }
+
+  function latestRender() {
+    return rendered[rendered.length - 1];
+  }
+
+  function latestOptions() {
+    return latestRender().options;
   }
 
   function selectAudioFile() {
@@ -36,6 +83,14 @@ describe('Cloudflare Turnstile verification', () => {
     const file = new File(['fake-audio-bytes'], 'recording.webm', { type: 'audio/webm' });
     Object.defineProperty(fileInput, 'files', { value: [file], configurable: true });
     fileInput.dispatchEvent(new Event('change', { bubbles: false }));
+  }
+
+  async function loadAudio() {
+    selectAudioFile();
+    // The async change handler awaits duration detection before enabling the
+    // process button; let those microtasks/timers settle.
+    await flush();
+    await flush();
   }
 
   function okResponse(data) {
@@ -46,35 +101,33 @@ describe('Cloudflare Turnstile verification', () => {
     return { ok: false, status, json: () => Promise.resolve(body), text: () => Promise.resolve('') };
   }
 
-  const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+  function startVerification() {
+    document.getElementById('processBtn').click();
+    return flush().then(() => flush());
+  }
 
-  async function loadAudio() {
-    selectAudioFile();
-    // The process button is enabled asynchronously by updateProcessButtonState.
-    await flush();
+  function submitToken(token) {
+    latestOptions().callback(token);
+    return flush();
   }
 
   beforeEach(() => {
     jest.resetModules();
     setupDOM();
-
-    turnstileMock = {
-      render: jest.fn(() => 'widget-1'),
-      execute: jest.fn(),
-      reset: jest.fn(),
-    };
-    window.turnstile = turnstileMock;
+    createTurnstileMock();
 
     fetchMock = jest.fn(() => Promise.resolve(okResponse({ english_text: 'hello world transcript', roman_telugu_text: 'namaskaram' })));
     global.fetch = fetchMock;
 
-    // jsdom has no media engine; make duration detection resolve synchronously.
+    // jsdom has no media engine; make duration detection resolve quickly.
     realAudio = global.Audio;
     realCreateObjectURL = global.URL.createObjectURL;
     realRevokeObjectURL = global.URL.revokeObjectURL;
     global.Audio = class {
       addEventListener(type, cb) {
-        if (type === 'loadedmetadata') cb();
+        if (type === 'loadedmetadata') {
+          cb();
+        }
       }
       removeEventListener() {}
     };
@@ -92,120 +145,217 @@ describe('Cloudflare Turnstile verification', () => {
     delete global.fetch;
   });
 
-  test('renders the widget with a site key and obtains a token before sending audio', async () => {
-    turnstileMock.execute.mockResolvedValue('fresh-turnstile-token');
-
+  test('renders the widget with execution=execute and callbacks, and sends the callback token', async () => {
     await loadAudio();
-    document.getElementById('processBtn').click();
-    await flush();
+    await startVerification();
+
+    expect(rendered).toHaveLength(1);
+    const options = latestOptions();
+    expect(options.execution).toBe('execute');
+    expect(typeof options.callback).toBe('function');
+    expect(typeof options['error-callback']).toBe('function');
+    expect(typeof options['expired-callback']).toBe('function');
+    expect(typeof options['timeout-callback']).toBe('function');
+    expect(executed).toEqual([rendered[0].id]);
+
+    // execute() did not resolve a token, so nothing may be sent yet.
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    await submitToken('fresh-token-1');
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    const [, opts] = fetchMock.mock.calls[0];
-    const formData = opts.body;
-    expect(formData.get('turnstile_token')).toBe('fresh-turnstile-token');
-    expect(formData.get('audio')).toBeTruthy();
+    const [url, opts] = fetchMock.mock.calls[0];
+    expect(url).toBe(EDGE_FUNCTION_URL);
+    const body = opts.body;
+    expect(body.get('turnstile_token')).toBe('fresh-token-1');
+    expect(body.get('audio')).toBeTruthy();
+    expect(body.get('audio').size).toBeGreaterThan(0);
+    expect(document.getElementById('recordingStatus').textContent).toBe('Complete');
 
-    expect(turnstileMock.render).toHaveBeenCalledTimes(1);
-    const siteKey = turnstileMock.render.mock.calls[0][1].sitekey;
-    expect(typeof siteKey).toBe('string');
-    expect(siteKey.length).toBeGreaterThan(0);
-
-    expect(turnstileMock.execute).toHaveBeenCalled();
-    // The token is invalidated after the request so it cannot be reused.
-    expect(turnstileMock.reset).toHaveBeenCalled();
+    // The consumed widget is reset/removed so it cannot be reused.
+    expect(turnstile.reset).toHaveBeenCalled();
+    expect(turnstile.remove).toHaveBeenCalled();
   });
 
-  test('does not send audio when Turnstile returns no token (missing token)', async () => {
-    turnstileMock.execute.mockResolvedValue('');
+  test('does not treat a token returned by execute() as the verification token', async () => {
+    turnstile.execute.mockImplementation((widgetId) => {
+      executed.push(widgetId);
+      return Promise.resolve('token-returned-by-execute');
+    });
 
     await loadAudio();
-    document.getElementById('processBtn').click();
+    await startVerification();
+
+    expect(executed).toHaveLength(1);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Settle the pending request through the documented timeout callback.
+    latestOptions()['timeout-callback']();
     await flush();
 
     expect(fetchMock).not.toHaveBeenCalled();
     expect(document.querySelector('.error-section').hidden).toBe(false);
-    expect(document.getElementById('errorMessage').textContent).toContain('Verification');
-    // No site key may appear in the error message.
-    expect(document.getElementById('errorMessage').textContent).not.toContain('1x000');
+    expect(document.getElementById('errorMessage').textContent).toMatch(/verification/i);
   });
 
-  test('handles Turnstile widget failure without sending audio', async () => {
-    turnstileMock.execute.mockRejectedValue(new Error('widget failure'));
+  test('rejects safely when execute() fails', async () => {
+    turnstile.execute.mockRejectedValueOnce(new Error('execution rejected'));
 
     await loadAudio();
-    document.getElementById('processBtn').click();
+    await startVerification();
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(document.querySelector('.error-section').hidden).toBe(false);
+    expect(document.getElementById('errorMessage').textContent).toMatch(/verification/i);
+  });
+
+  test('rejects and sends nothing when the error callback fires', async () => {
+    await loadAudio();
+    await startVerification();
+
+    latestOptions()['error-callback']('invalid-input-response');
     await flush();
 
     expect(fetchMock).not.toHaveBeenCalled();
     expect(document.querySelector('.error-section').hidden).toBe(false);
+    expect(document.getElementById('errorMessage').textContent).toMatch(/verification/i);
+    expect(document.getElementById('recordingStatus').textContent).toBe('Idle');
   });
 
-  test('obtains a fresh token after an expired or invalid token (401)', async () => {
-    const token1 = 'expired-token-1';
-    const token2 = 'fresh-token-2';
-    turnstileMock.execute.mockResolvedValueOnce(token1).mockResolvedValueOnce(token2);
-
-    fetchMock
-      .mockResolvedValueOnce(errorResponse(401, { error: 'Verification failed.', code: 'turnstile_invalid' }))
-      .mockResolvedValue(okResponse({ english_text: 'hello world transcript', roman_telugu_text: 'namaskaram' }));
-
+  test('rejects and sends nothing when the expired callback fires', async () => {
     await loadAudio();
-    document.getElementById('processBtn').click();
+    await startVerification();
+
+    latestOptions()['expired-callback']();
     await flush();
 
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(document.querySelector('.error-section').hidden).toBe(false);
+    expect(document.getElementById('errorMessage').textContent).toMatch(/verification/i);
+  });
+
+  test('rejects and sends nothing when the timeout callback fires', async () => {
+    await loadAudio();
+    await startVerification();
+
+    latestOptions()['timeout-callback']();
+    await flush();
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(document.querySelector('.error-section').hidden).toBe(false);
+    expect(document.getElementById('errorMessage').textContent).toMatch(/verification/i);
+  });
+
+  test('uses a fresh widget/token on retry and ignores a stale callback', async () => {
+    await loadAudio();
+    await startVerification();
+
+    const first = latestOptions();
+    await submitToken('token-1');
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(fetchMock.mock.calls[0][1].body.get('turnstile_token')).toBe(token1);
-    expect(document.getElementById('errorMessage').textContent).toContain('Verification failed or expired');
+    expect(fetchMock.mock.calls[0][1].body.get('turnstile_token')).toBe('token-1');
 
-    // Retry after the error: a fresh token must be obtained and sent.
+    // Second request (retry with the same audio).
     document.getElementById('processBtn').click();
     await flush();
 
+    expect(rendered).toHaveLength(2);
+    const second = latestOptions();
+    expect(second).not.toBe(first);
+    expect(second.execution).toBe('execute');
+    expect(executed).toEqual([rendered[0].id, rendered[1].id]);
+    expect(resets).toContain(rendered[0].id);
+    expect(removed).toContain(rendered[0].id);
+
+    // A callback from the previous challenge must not resolve the new request.
+    first.callback('stale-token');
+    await flush();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    await submitToken('token-2');
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(fetchMock.mock.calls[1][1].body.get('turnstile_token')).toBe(token2);
-    expect(document.querySelector('.results-section').hidden).toBe(false);
-    expect(turnstileMock.execute).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1][1].body.get('turnstile_token')).toBe('token-2');
   });
 
-  test('translation retry sends turnstile_token in its JSON request', async () => {
-    turnstileMock.execute.mockResolvedValue('retry-token');
-
+  test('translation retry sends a fresh token in the JSON request', async () => {
     await loadAudio();
-    document.getElementById('processBtn').click();
-    await flush();
-
+    await startVerification();
+    await submitToken('audio-token-1');
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
-    // Trigger translation retry without re-uploading audio.
     document.getElementById('englishText').value = 'hello world';
     document.getElementById('retryBtn').click();
     await flush();
 
+    expect(rendered).toHaveLength(2);
+    const second = latestOptions();
+    expect(second.execution).toBe('execute');
+    await submitToken('retry-token-2');
+
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    const [, retryOpts] = fetchMock.mock.calls[1];
+    const retryOpts = fetchMock.mock.calls[1][1];
     expect(retryOpts.headers['Content-Type']).toBe('application/json');
     const body = JSON.parse(retryOpts.body);
     expect(body.english_text).toBe('hello world');
-    expect(body.turnstile_token).toBe('retry-token');
+    expect(body.turnstile_token).toBe('retry-token-2');
+  });
+
+  test('obtains a fresh token after a 401 verification failure', async () => {
+    fetchMock.mockResolvedValueOnce(errorResponse(401, { error: 'Verification failed.', code: 'turnstile_invalid' }));
+
+    await loadAudio();
+    await startVerification();
+    await submitToken('token-1');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][1].body.get('turnstile_token')).toBe('token-1');
+    expect(document.getElementById('errorMessage').textContent).toMatch(/verification failed/i);
+    expect(document.getElementById('recordingStatus').textContent).toBe('Idle');
+
+    document.getElementById('processBtn').click();
+    await flush();
+
+    expect(rendered).toHaveLength(2);
+    const second = latestOptions();
+    expect(second.execution).toBe('execute');
+    await submitToken('token-2');
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1][1].body.get('turnstile_token')).toBe('token-2');
+    expect(document.querySelector('.results-section').hidden).toBe(false);
+    expect(document.getElementById('recordingStatus').textContent).toBe('Complete');
   });
 
   test('prevents duplicate submissions while verification is pending', async () => {
-    // Resolve the token slowly so a second click lands while pending.
-    let resolveToken;
-    turnstileMock.execute = jest.fn(() => new Promise((resolve) => { resolveToken = resolve; }));
-
     await loadAudio();
-    document.getElementById('processBtn').click();
+    await startVerification();
 
-    // Click again immediately while the first verification is pending.
-    document.getElementById('processBtn').click();
+    expect(rendered).toHaveLength(1);
+    expect(executed).toHaveLength(1);
 
+    // Simulate a second click even though the button is disabled while
+    // processing; the handler must reject it without a new challenge/request.
+    document.getElementById('processBtn').disabled = false;
+    document.getElementById('processBtn').dispatchEvent(new Event('click', { bubbles: true }));
     await flush();
-    resolveToken('pending-token');
-    await flush();
 
-    // Only one backend request should have been sent.
+    expect(rendered).toHaveLength(1);
+    expect(executed).toHaveLength(1);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    await submitToken('duplicate-token');
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(fetchMock.mock.calls[0][1].body.get('turnstile_token')).toBe('pending-token');
+    expect(fetchMock.mock.calls[0][1].body.get('turnstile_token')).toBe('duplicate-token');
+  });
+
+  test('never renders tokens or the site key in error text or the document', async () => {
+    await loadAudio();
+    await startVerification();
+    await submitToken('secret-token-value');
+
+    const errorMessage = document.getElementById('errorMessage').textContent;
+    expect(errorMessage).not.toContain(SITE_KEY);
+    expect(errorMessage).not.toContain('secret-token-value');
+    expect(document.body.textContent).not.toContain('secret-token-value');
+    expect(document.body.textContent).not.toContain(SITE_KEY);
   });
 });

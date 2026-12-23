@@ -24,8 +24,12 @@
         <label for="fileInput" class="btn-upload">Upload audio file</label>
         <button id="processBtn" type="button" disabled>Process audio</button>
       </div>
+      <div class="recording-status-row">
+        <span id="recordingTimer" class="recording-timer" role="timer" aria-live="off">00:00</span>
+        <span id="recordingStatus" class="recording-status" role="status" aria-live="polite">Idle</span>
+      </div>
       <!-- Cloudflare Turnstile verification widget (rendered by app.js). -->
-      <div id="turnstile-widget" class="turnstile-widget" aria-hidden="true"></div>
+      <div id="turnstile-widget" class="turnstile-widget"></div>
       <p id="audioHint" class="hint">Supports WAV, MP3, WebM, M4A. Max 10 MB.</p>
     </section>
 

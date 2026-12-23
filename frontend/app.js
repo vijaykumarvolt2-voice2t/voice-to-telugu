@@ -18,19 +18,27 @@
   const teluguText = document.getElementById('teluguText');
   const downloadBtn = document.getElementById('downloadBtn');
   const retryBtn = document.getElementById('retryBtn');
+  const recordingTimer = document.getElementById('recordingTimer');
+  const recordingStatus = document.getElementById('recordingStatus');
 
   // State
   let mediaRecorder = null;
   let audioChunks = [];
   let lastAudioBlob = null; // held temporarily in memory only
   let isRecording = false;
+  let isStopping = false;
+  let recordingStartTime = 0;
+  let recordingTimerInterval = null;
   let lastEnglishText = '';
   let lastTeluguText = '';
 
   // Turnstile verification state. A fresh, single-use token is obtained for
-  // every backend request and is never reused. The widget ID tracks the
-  // rendered widget so it can be reset (invalidating its token) between uses.
+  // every backend request and is never reused. Each request gets its own widget
+  // and callback, so a late callback from a previous challenge cannot resolve
+  // a newer request.
   let turnstileWidgetId = null;
+  let turnstilePending = null;
+  let turnstileRequestSeq = 0;
   let isProcessing = false;
 
   // Configuration
@@ -40,6 +48,9 @@
     allowedTypes: ['audio/wav', 'audio/mpeg', 'audio/mp3', 'audio/webm', 'audio/mp4', 'audio/m4a', 'audio/ogg'],
     edgeFunctionUrl: '', // set at runtime from data attribute or env
   };
+
+  const TURNSTILE_TIMEOUT_MS = 30000;
+  const RECORDING_TICK_MS = 1000;
 
   // ---- Duration detection helper ----
   function detectDuration(file) {
@@ -77,6 +88,50 @@
     progressBar.style.width = percent + '%';
   }
 
+  // ---- Recording timer ----
+  function formatDuration(totalSeconds) {
+    const safeSeconds = Math.max(0, Math.floor(totalSeconds));
+    const minutes = Math.floor(safeSeconds / 60);
+    const seconds = safeSeconds % 60;
+    return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+  }
+
+  function updateRecordingTimer() {
+    if (!recordingTimer) {
+      return;
+    }
+    const elapsedSeconds = recordingStartTime ? Math.floor((Date.now() - recordingStartTime) / 1000) : 0;
+    recordingTimer.textContent = formatDuration(elapsedSeconds);
+  }
+
+  function startRecordingTimer() {
+    stopRecordingTimer();
+    recordingStartTime = Date.now();
+    updateRecordingTimer();
+    recordingTimerInterval = setInterval(updateRecordingTimer, RECORDING_TICK_MS);
+  }
+
+  function stopRecordingTimer() {
+    if (recordingTimerInterval !== null) {
+      clearInterval(recordingTimerInterval);
+      recordingTimerInterval = null;
+    }
+    recordingStartTime = 0;
+  }
+
+  function resetRecordingTimer() {
+    stopRecordingTimer();
+    if (recordingTimer) {
+      recordingTimer.textContent = '00:00';
+    }
+  }
+
+  function setRecordingStatus(text) {
+    if (recordingStatus) {
+      recordingStatus.textContent = text;
+    }
+  }
+
   function showError(message) {
     errorMessage.textContent = message;
     errorSection.hidden = false;
@@ -109,49 +164,125 @@
   }
 
   // ---- Recording ----
+  function finalizeRecording() {
+    if (mediaRecorder && mediaRecorder.stream) {
+      mediaRecorder.stream.getTracks().forEach((track) => track.stop());
+    }
+    mediaRecorder = null;
+    isRecording = false;
+    isStopping = false;
+    resetRecordingTimer();
+    setRecordingUI(false);
+  }
+
   async function startRecording() {
+    if (isRecording || isStopping) {
+      return;
+    }
+
+    hideError();
+    resetRecordingTimer();
+    setRecordingStatus('Idle');
+    setStatus('Requesting microphone...');
+    setProgress(0);
+
+    let stream = null;
+    let recorder = null;
+
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      mediaRecorder = new MediaRecorder(stream);
+      if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+        throw new Error('MediaDevices is not available');
+      }
+      if (typeof MediaRecorder === 'undefined') {
+        throw new Error('MediaRecorder is not supported');
+      }
+
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      recorder = new MediaRecorder(stream);
+      mediaRecorder = recorder;
       audioChunks = [];
 
-      mediaRecorder.ondataavailable = (event) => {
-        if (event.data.size > 0) {
+      recorder.ondataavailable = (event) => {
+        if (event.data && event.data.size > 0) {
           audioChunks.push(event.data);
         }
       };
 
-      mediaRecorder.onstop = () => {
+      recorder.onstop = () => {
         const blob = new Blob(audioChunks, { type: 'audio/webm' });
         lastAudioBlob = blob;
-        stream.getTracks().forEach((track) => track.stop());
+        if (recorder.stream) {
+          recorder.stream.getTracks().forEach((track) => track.stop());
+        }
         mediaRecorder = null;
+        isRecording = false;
+        isStopping = false;
+        resetRecordingTimer();
         setRecordingUI(false);
         setStatus('Recording complete. Ready to process.');
+        setRecordingStatus('Recording complete');
+        updateProcessButtonState();
       };
 
-      mediaRecorder.onerror = () => {
-        stream.getTracks().forEach((track) => track.stop());
+      recorder.onerror = () => {
+        if (recorder.stream) {
+          recorder.stream.getTracks().forEach((track) => track.stop());
+        }
         mediaRecorder = null;
+        isRecording = false;
+        isStopping = false;
+        resetRecordingTimer();
         setRecordingUI(false);
-        showError('Microphone recording failed. Please try again or upload a file.');
+        showError('Microphone recording failed. Please try again or upload an audio file.');
+        setStatus('Recording error');
+        setRecordingStatus('Recording error');
       };
 
-      mediaRecorder.start();
+      recorder.start();
       isRecording = true;
       setRecordingUI(true);
       setStatus('Recording... speak now.');
-      setProgress(0);
-    } catch (err) {
-      console.error(err);
-      showError('Could not access the microphone. Please allow microphone access or upload an audio file instead.');
+      setRecordingStatus('Recording...');
+      startRecordingTimer();
+      updateProcessButtonState();
+    } catch {
+      if (recorder && recorder.state && recorder.state !== 'inactive') {
+        try {
+          recorder.stop();
+        } catch {
+          // Ignore cleanup errors; the tracks are stopped below.
+        }
+      }
+      if (stream) {
+        stream.getTracks().forEach((track) => track.stop());
+      }
+      mediaRecorder = null;
+      isRecording = false;
+      isStopping = false;
+      resetRecordingTimer();
+      setRecordingUI(false);
+      showError('Could not start recording. Please allow microphone access or upload an audio file instead.');
+      setStatus('Idle');
+      setRecordingStatus('Idle');
     }
   }
 
   function stopRecording() {
-    if (mediaRecorder && isRecording) {
+    if (!mediaRecorder || !isRecording || isStopping) {
+      return;
+    }
+    isStopping = true;
+    isRecording = false;
+    resetRecordingTimer();
+    setRecordingStatus('Finishing...');
+    setStatus('Finishing recording...');
+    try {
       mediaRecorder.stop();
-      isRecording = false;
+    } catch {
+      finalizeRecording();
+      showError('Could not stop the recorder. Please try again or upload an audio file.');
+      setStatus('Idle');
+      setRecordingStatus('Idle');
     }
   }
 
@@ -160,8 +291,14 @@
     recordBtn.classList.toggle('recording', recording);
     recordIcon.textContent = recording ? '&#10006;' : '&#9203;';
     recordLabel.textContent = recording ? 'Stop' : 'Record';
-    recordBtn.setAttribute('aria-pressed', recording);
-    fileInput.disabled = recording;
+    recordBtn.setAttribute('aria-pressed', String(recording));
+    fileInput.disabled = recording || isProcessing;
+    if (recordingTimer) {
+      recordingTimer.classList.toggle('recording-active', recording);
+    }
+    if (recordingStatus) {
+      recordingStatus.classList.toggle('recording-active', recording);
+    }
   }
 
   // ---- File validation ----
@@ -192,7 +329,7 @@
     let durationSeconds = null;
     try {
       durationSeconds = await detectDuration(file);
-    } catch (err) {
+    } catch {
       durationSeconds = null;
     }
 
@@ -204,6 +341,7 @@
 
     hideError();
     lastAudioBlob = file;
+    setRecordingStatus('Idle');
     setStatus('File selected. Ready to process.');
     setProgress(0);
     fileInput.value = ''; // reset so same file can be re-selected
@@ -255,17 +393,21 @@
     setProcessingUI(true);
     hideError();
     resultsSection.hidden = true;
-    setStatus('Verifying...');
+    setStatus('Preparing verification...');
+    setRecordingStatus('Preparing...');
 
     let token;
     try {
       token = await obtainTurnstileToken();
-    } catch {
+      setStatus('Listening... transcribing audio.');
+      setRecordingStatus('Listening...');
+    } catch (error) {
       isProcessing = false;
       setProcessingUI(false);
       updateProcessButtonState();
-      resetTurnstile();
-      showError('Verification could not be completed. Please refresh the page and try again.');
+      disposeTurnstileWidget();
+      showError(verificationErrorMessage(error));
+      setRecordingStatus('Idle');
       return;
     }
 
@@ -283,15 +425,16 @@
       isProcessing = false;
       setProcessingUI(false);
       updateProcessButtonState();
-      resetTurnstile();
+      disposeTurnstileWidget();
       showError('Network error. Could not reach the backend. Check your connection and the Edge Function URL.');
+      setRecordingStatus('Idle');
       return;
     }
 
     isProcessing = false;
     setProcessingUI(false);
     updateProcessButtonState();
-    resetTurnstile();
+    disposeTurnstileWidget();
 
     if (!response.ok) {
       let detail = '';
@@ -302,14 +445,22 @@
         detail = response.statusText;
       }
       if (response.status === 401) {
-        showError('Verification failed or expired. Please refresh the page and try again.');
+        showError('Verification failed. Please try again with a fresh challenge.');
       } else {
         showError(`Backend error (${response.status}): ${detail || 'Request failed.'}`);
       }
+      setRecordingStatus('Idle');
       return;
     }
 
-    const data = await response.json();
+    let data;
+    try {
+      data = await response.json();
+    } catch {
+      showError('Unexpected response from the backend. Please try again.');
+      setRecordingStatus('Idle');
+      return;
+    }
     handleProcessResult(data);
   }
 
@@ -325,17 +476,21 @@
     isProcessing = true;
     setProcessingUI(true);
     hideError();
-    setStatus('Retrying translation...');
+    setStatus('Preparing verification...');
+    setRecordingStatus('Preparing...');
 
     let token;
     try {
       token = await obtainTurnstileToken();
-    } catch {
+      setStatus('Translating...');
+      setRecordingStatus('Translating...');
+    } catch (error) {
       isProcessing = false;
       setProcessingUI(false);
       updateProcessButtonState();
-      resetTurnstile();
-      showError('Verification could not be completed. Please refresh the page and try again.');
+      disposeTurnstileWidget();
+      showError(verificationErrorMessage(error));
+      setRecordingStatus('Idle');
       return;
     }
 
@@ -350,15 +505,16 @@
       isProcessing = false;
       setProcessingUI(false);
       updateProcessButtonState();
-      resetTurnstile();
+      disposeTurnstileWidget();
       showError('Network error during translation retry.');
+      setRecordingStatus('Idle');
       return;
     }
 
     isProcessing = false;
     setProcessingUI(false);
     updateProcessButtonState();
-    resetTurnstile();
+    disposeTurnstileWidget();
 
     if (!response.ok) {
       let detail = '';
@@ -369,14 +525,22 @@
         detail = response.statusText;
       }
       if (response.status === 401) {
-        showError('Verification failed or expired. Please refresh the page and try again.');
+        showError('Verification failed. Please try again with a fresh challenge.');
       } else {
         showError(`Translation retry failed (${response.status}): ${detail || 'Request failed.'}`);
       }
+      setRecordingStatus('Idle');
       return;
     }
 
-    const data = await response.json();
+    let data;
+    try {
+      data = await response.json();
+    } catch {
+      showError('Unexpected response from the backend. Please try again.');
+      setRecordingStatus('Idle');
+      return;
+    }
     handleProcessResult(data);
   }
 
@@ -394,6 +558,7 @@
     } else {
       setStatus('Complete');
     }
+    setRecordingStatus('Complete');
     updateProcessButtonState();
   }
 
@@ -406,17 +571,33 @@
     return dataKey;
   }
 
-  async function loadTurnstileApi() {
+  function loadTurnstileApi() {
     if (window.turnstile) {
-      return window.turnstile;
+      return Promise.resolve(window.turnstile);
     }
     const existing = document.querySelector('script[src*="challenges.cloudflare.com/turnstile"]');
     if (existing) {
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error('Turnstile API load timed out')), 15000);
         const cleanup = () => clearTimeout(timer);
-        existing.addEventListener('load', () => { cleanup(); resolve(window.turnstile); }, { once: true });
-        existing.addEventListener('error', () => { cleanup(); reject(new Error('Turnstile API failed to load')); }, { once: true });
+        const onLoad = () => {
+          cleanup();
+          if (window.turnstile) {
+            resolve(window.turnstile);
+          } else {
+            reject(new Error('Turnstile API failed to initialize'));
+          }
+        };
+        const onError = () => {
+          cleanup();
+          reject(new Error('Turnstile API failed to load'));
+        };
+        existing.addEventListener('load', onLoad, { once: true });
+        existing.addEventListener('error', onError, { once: true });
+        if (window.turnstile) {
+          cleanup();
+          resolve(window.turnstile);
+        }
       });
     }
     return new Promise((resolve, reject) => {
@@ -425,45 +606,20 @@
       script.async = true;
       const timer = setTimeout(() => reject(new Error('Turnstile API load timed out')), 15000);
       const cleanup = () => clearTimeout(timer);
-      script.onload = () => { cleanup(); resolve(window.turnstile); };
-      script.onerror = () => { cleanup(); reject(new Error('Turnstile API failed to load')); };
+      script.onload = () => {
+        cleanup();
+        if (window.turnstile) {
+          resolve(window.turnstile);
+        } else {
+          reject(new Error('Turnstile API failed to initialize'));
+        }
+      };
+      script.onerror = () => {
+        cleanup();
+        reject(new Error('Turnstile API failed to load'));
+      };
       document.head.appendChild(script);
     });
-  }
-
-  async function renderTurnstileWidget() {
-    if (turnstileWidgetId !== null) {
-      return turnstileWidgetId;
-    }
-    const turnstile = await loadTurnstileApi();
-    const container = ensureTurnstileContainer();
-    turnstileWidgetId = turnstile.render(container.id, {
-      sitekey: getTurnstileSiteKey(),
-      action: 'transcribe_and_translate',
-    });
-    return turnstileWidgetId;
-  }
-
-  async function obtainTurnstileToken() {
-    // Never reuse a token: invalidate any previously issued token first so
-    // every backend request carries a fresh, single-use token.
-    resetTurnstile();
-    await renderTurnstileWidget();
-    const token = await window.turnstile.execute(turnstileWidgetId);
-    if (!token || typeof token !== 'string' || token.length === 0) {
-      throw new Error('Turnstile did not return a token');
-    }
-    return token;
-  }
-
-  function resetTurnstile() {
-    if (window.turnstile && turnstileWidgetId !== null) {
-      try {
-        window.turnstile.reset(turnstileWidgetId);
-      } catch {
-        // Ignore reset failures; the token is already discarded.
-      }
-    }
   }
 
   function ensureTurnstileContainer() {
@@ -475,6 +631,184 @@
       document.body.appendChild(container);
     }
     return container;
+  }
+
+  function disposeTurnstileWidget() {
+    if (turnstileWidgetId !== null && window.turnstile) {
+      try {
+        window.turnstile.reset(turnstileWidgetId);
+      } catch {
+        // Ignore reset failures; the widget is being discarded anyway.
+      }
+      let removed = false;
+      if (typeof window.turnstile.remove === 'function') {
+        try {
+          window.turnstile.remove(turnstileWidgetId);
+          removed = true;
+        } catch {
+          removed = false;
+        }
+      }
+      if (!removed) {
+        ensureTurnstileContainer().innerHTML = '';
+      }
+    }
+    turnstileWidgetId = null;
+    if (turnstilePending) {
+      const pending = turnstilePending;
+      turnstilePending = null;
+      pending.reject(new Error('Turnstile widget was reset'));
+    }
+  }
+
+  function obtainTurnstileToken() {
+    const requestSeq = ++turnstileRequestSeq;
+    if (turnstilePending && turnstilePending.requestSeq !== requestSeq) {
+      const previous = turnstilePending;
+      turnstilePending = null;
+      previous.reject(new Error('Turnstile verification was replaced'));
+    }
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let timeoutId = null;
+
+      const cleanup = () => {
+        if (timeoutId !== null) {
+          clearTimeout(timeoutId);
+          timeoutId = null;
+        }
+        if (turnstilePending && turnstilePending.requestSeq === requestSeq) {
+          turnstilePending = null;
+        }
+      };
+
+      const settle = (fn, value) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        fn(value);
+      };
+
+      turnstilePending = {
+        requestSeq,
+        resolve: (token) => settle(resolve, token),
+        reject: (error) => settle(reject, error),
+      };
+
+      timeoutId = setTimeout(() => {
+        settle(reject, new Error('Turnstile verification timed out'));
+      }, TURNSTILE_TIMEOUT_MS);
+
+      (async () => {
+        try {
+          const turnstile = await loadTurnstileApi();
+          if (settled) {
+            return;
+          }
+
+          // Reset any previous widget/token before starting a fresh challenge.
+          if (turnstileWidgetId !== null && turnstile) {
+            try {
+              turnstile.reset(turnstileWidgetId);
+            } catch {
+              // Ignore reset failures; the old token is discarded with the widget.
+            }
+          }
+
+          // Render a widget bound to this specific request. Re-rendering (rather
+          // than reusing one shared callback) guarantees a stale challenge from
+          // a previous request cannot resolve this one.
+          if (turnstileWidgetId !== null) {
+            let removed = false;
+            if (typeof turnstile.remove === 'function') {
+              try {
+                turnstile.remove(turnstileWidgetId);
+                removed = true;
+              } catch {
+                removed = false;
+              }
+            }
+            if (!removed) {
+              ensureTurnstileContainer().innerHTML = '';
+            }
+          }
+          turnstileWidgetId = null;
+
+          const container = ensureTurnstileContainer();
+          const widgetId = turnstile.render(container.id, {
+            sitekey: getTurnstileSiteKey(),
+            action: 'transcribe_and_translate',
+            execution: 'execute',
+            callback: (token) => {
+              if (settled || requestSeq !== turnstileRequestSeq) {
+                return;
+              }
+              if (typeof token !== 'string' || token.length === 0) {
+                settle(reject, new Error('Turnstile did not return a token'));
+                return;
+              }
+              settle(resolve, token);
+            },
+            'error-callback': () => {
+              if (settled || requestSeq !== turnstileRequestSeq) {
+                return;
+              }
+              settle(reject, new Error('Turnstile verification failed'));
+            },
+            'expired-callback': () => {
+              if (settled || requestSeq !== turnstileRequestSeq) {
+                return;
+              }
+              settle(reject, new Error('Turnstile token expired'));
+            },
+            'timeout-callback': () => {
+              if (settled || requestSeq !== turnstileRequestSeq) {
+                return;
+              }
+              settle(reject, new Error('Turnstile verification timed out'));
+            },
+          });
+
+          if (settled) {
+            return;
+          }
+          turnstileWidgetId = widgetId;
+
+          try {
+            const execution = turnstile.execute(widgetId);
+            if (execution && typeof execution.then === 'function') {
+              execution.catch((error) => {
+                if (!settled) {
+                  settle(reject, error instanceof Error ? error : new Error('Turnstile execution failed'));
+                }
+              });
+            }
+          } catch (error) {
+            if (!settled) {
+              settle(reject, error instanceof Error ? error : new Error('Turnstile execution failed'));
+            }
+          }
+        } catch (error) {
+          if (!settled) {
+            settle(reject, error instanceof Error ? error : new Error('Turnstile initialization failed'));
+          }
+        }
+      })();
+    });
+  }
+
+  function verificationErrorMessage(error) {
+    const message = error && error.message ? String(error.message) : '';
+    if (/timeout/i.test(message)) {
+      return 'Verification timed out. Please try again.';
+    }
+    if (/load|initializ/i.test(message)) {
+      return 'Could not load the verification widget. Check your connection and try again.';
+    }
+    return 'We could not complete verification. Please try again in a moment.';
   }
 
   if (processBtn) {
@@ -567,6 +901,9 @@
     },
     CONFIG,
     validateFile,
+    getRecordingTimer: () => (recordingTimer ? recordingTimer.textContent : '00:00'),
+    getRecordingStatus: () => (recordingStatus ? recordingStatus.textContent : ''),
+    isRecordingNow: () => isRecording,
   };
 
 })();

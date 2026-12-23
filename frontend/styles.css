@@ -90,6 +90,8 @@ input[type="file"] { font-size: 0.95rem; }
 
 .hint { font-size: 0.875rem; color: var(--muted); margin-top: 0.25rem; }
 
+.turnstile-widget { margin: 0.75rem 0; display: flex; justify-content: center; }
+
 .status-row { display: flex; justify-content: space-between; gap: 0.5rem; margin-bottom: 0.5rem; font-size: 0.95rem; }
 .status-value { font-weight: 600; }
 

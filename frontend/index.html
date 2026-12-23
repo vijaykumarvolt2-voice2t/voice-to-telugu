@@ -24,6 +24,8 @@
         <label for="fileInput" class="btn-upload">Upload audio file</label>
         <button id="processBtn" type="button" disabled>Process audio</button>
       </div>
+      <!-- Cloudflare Turnstile verification widget (rendered by app.js). -->
+      <div id="turnstile-widget" class="turnstile-widget" aria-hidden="true"></div>
       <p id="audioHint" class="hint">Supports WAV, MP3, WebM, M4A. Max 10 MB.</p>
     </section>
 
@@ -71,6 +73,8 @@
     <p>Voice to Telugu &mdash; audio is processed temporarily and never permanently stored.</p>
   </footer>
 
-  <script src="app.js" data-edge-function-url="https://scpbiekxyecrchwoorrn.supabase.co/functions/v1/transcribe-and-translate"></script>
+  <!-- Cloudflare Turnstile JavaScript API (official, render=explicit). -->
+  <script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit" async defer></script>
+  <script src="app.js" data-edge-function-url="https://scpbiekxyecrchwoorrn.supabase.co/functions/v1/transcribe-and-translate" data-turnstile-site-key="0x4AAAAAAG6lIc9oPj6Z4vAX"></script>
 </body>
 </html>

@@ -27,6 +27,12 @@
   let lastEnglishText = '';
   let lastTeluguText = '';
 
+  // Turnstile verification state. A fresh, single-use token is obtained for
+  // every backend request and is never reused. The widget ID tracks the
+  // rendered widget so it can be reset (invalidating its token) between uses.
+  let turnstileWidgetId = null;
+  let isProcessing = false;
+
   // Configuration
   const CONFIG = {
     maxFileSizeBytes: 10 * 1024 * 1024, // 10 MB
@@ -216,12 +222,21 @@
   const scriptEl = document.querySelector('script[data-edge-function-url]');
   const edgeFunctionUrl = scriptEl ? scriptEl.getAttribute('data-edge-function-url') : '';
 
+  // Cloudflare Turnstile site key is required in production; no silent test-key fallback.
+  const __turnstileSiteKey = scriptEl ? scriptEl.getAttribute('data-turnstile-site-key') : null;
+  if (!__turnstileSiteKey) {
+    throw new Error('Turnstile Site Key is not configured. Set data-turnstile-site-key in index.html.');
+  }
+
   function setProcessingUI(processing) {
     if (processBtn) {
       processBtn.disabled = processing || !lastAudioBlob;
     }
     recordBtn.disabled = processing;
     fileInput.disabled = processing || isRecording;
+    if (retryBtn) {
+      retryBtn.disabled = processing;
+    }
     setProgress(processing ? 20 : 0);
   }
 
@@ -229,17 +244,34 @@
     if (!processBtn) {
       return;
     }
-    processBtn.disabled = !lastAudioBlob || isRecording;
+    processBtn.disabled = !lastAudioBlob || isRecording || isProcessing;
   }
 
   async function sendAudioForProcessing(blob) {
+    if (isProcessing) {
+      return;
+    }
+    isProcessing = true;
     setProcessingUI(true);
     hideError();
     resultsSection.hidden = true;
-    setStatus('Sending audio to backend...');
+    setStatus('Verifying...');
+
+    let token;
+    try {
+      token = await obtainTurnstileToken();
+    } catch {
+      isProcessing = false;
+      setProcessingUI(false);
+      updateProcessButtonState();
+      resetTurnstile();
+      showError('Verification could not be completed. Please refresh the page and try again.');
+      return;
+    }
 
     const formData = new FormData();
     formData.append('audio', blob);
+    formData.append('turnstile_token', token);
 
     let response;
     try {
@@ -247,14 +279,19 @@
         method: 'POST',
         body: formData,
       });
-    } catch (err) {
+    } catch {
+      isProcessing = false;
       setProcessingUI(false);
+      updateProcessButtonState();
+      resetTurnstile();
       showError('Network error. Could not reach the backend. Check your connection and the Edge Function URL.');
       return;
     }
 
+    isProcessing = false;
     setProcessingUI(false);
     updateProcessButtonState();
+    resetTurnstile();
 
     if (!response.ok) {
       let detail = '';
@@ -264,7 +301,11 @@
       } catch {
         detail = response.statusText;
       }
-      showError(`Backend error (${response.status}): ${detail || 'Request failed.'}`);
+      if (response.status === 401) {
+        showError('Verification failed or expired. Please refresh the page and try again.');
+      } else {
+        showError(`Backend error (${response.status}): ${detail || 'Request failed.'}`);
+      }
       return;
     }
 
@@ -278,24 +319,47 @@
       showError('No English transcript available to retry translation.');
       return;
     }
+    if (isProcessing) {
+      return;
+    }
+    isProcessing = true;
     setProcessingUI(true);
     hideError();
     setStatus('Retrying translation...');
+
+    let token;
+    try {
+      token = await obtainTurnstileToken();
+    } catch {
+      isProcessing = false;
+      setProcessingUI(false);
+      updateProcessButtonState();
+      resetTurnstile();
+      showError('Verification could not be completed. Please refresh the page and try again.');
+      return;
+    }
 
     let response;
     try {
       response = await fetch(edgeFunctionUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ english_text: english }),
+        body: JSON.stringify({ english_text: english, turnstile_token: token }),
       });
-    } catch (err) {
+    } catch {
+      isProcessing = false;
       setProcessingUI(false);
+      updateProcessButtonState();
+      resetTurnstile();
       showError('Network error during translation retry.');
       return;
     }
 
+    isProcessing = false;
     setProcessingUI(false);
+    updateProcessButtonState();
+    resetTurnstile();
+
     if (!response.ok) {
       let detail = '';
       try {
@@ -304,7 +368,11 @@
       } catch {
         detail = response.statusText;
       }
-      showError(`Translation retry failed (${response.status}): ${detail || 'Request failed.'}`);
+      if (response.status === 401) {
+        showError('Verification failed or expired. Please refresh the page and try again.');
+      } else {
+        showError(`Translation retry failed (${response.status}): ${detail || 'Request failed.'}`);
+      }
       return;
     }
 
@@ -327,6 +395,86 @@
       setStatus('Complete');
     }
     updateProcessButtonState();
+  }
+
+  // ---- Cloudflare Turnstile helpers ----
+  function getTurnstileSiteKey() {
+    const dataKey = scriptEl ? scriptEl.getAttribute('data-turnstile-site-key') : null;
+    if (!dataKey) {
+      throw new Error('Turnstile Site Key is not configured. Set data-turnstile-site-key in index.html.');
+    }
+    return dataKey;
+  }
+
+  async function loadTurnstileApi() {
+    if (window.turnstile) {
+      return window.turnstile;
+    }
+    const existing = document.querySelector('script[src*="challenges.cloudflare.com/turnstile"]');
+    if (existing) {
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('Turnstile API load timed out')), 15000);
+        const cleanup = () => clearTimeout(timer);
+        existing.addEventListener('load', () => { cleanup(); resolve(window.turnstile); }, { once: true });
+        existing.addEventListener('error', () => { cleanup(); reject(new Error('Turnstile API failed to load')); }, { once: true });
+      });
+    }
+    return new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+      script.async = true;
+      const timer = setTimeout(() => reject(new Error('Turnstile API load timed out')), 15000);
+      const cleanup = () => clearTimeout(timer);
+      script.onload = () => { cleanup(); resolve(window.turnstile); };
+      script.onerror = () => { cleanup(); reject(new Error('Turnstile API failed to load')); };
+      document.head.appendChild(script);
+    });
+  }
+
+  async function renderTurnstileWidget() {
+    if (turnstileWidgetId !== null) {
+      return turnstileWidgetId;
+    }
+    const turnstile = await loadTurnstileApi();
+    const container = ensureTurnstileContainer();
+    turnstileWidgetId = turnstile.render(container.id, {
+      sitekey: getTurnstileSiteKey(),
+      action: 'transcribe_and_translate',
+    });
+    return turnstileWidgetId;
+  }
+
+  async function obtainTurnstileToken() {
+    // Never reuse a token: invalidate any previously issued token first so
+    // every backend request carries a fresh, single-use token.
+    resetTurnstile();
+    await renderTurnstileWidget();
+    const token = await window.turnstile.execute(turnstileWidgetId);
+    if (!token || typeof token !== 'string' || token.length === 0) {
+      throw new Error('Turnstile did not return a token');
+    }
+    return token;
+  }
+
+  function resetTurnstile() {
+    if (window.turnstile && turnstileWidgetId !== null) {
+      try {
+        window.turnstile.reset(turnstileWidgetId);
+      } catch {
+        // Ignore reset failures; the token is already discarded.
+      }
+    }
+  }
+
+  function ensureTurnstileContainer() {
+    let container = document.getElementById('turnstile-widget');
+    if (!container) {
+      container = document.createElement('div');
+      container.id = 'turnstile-widget';
+      container.className = 'turnstile-widget';
+      document.body.appendChild(container);
+    }
+    return container;
   }
 
   if (processBtn) {

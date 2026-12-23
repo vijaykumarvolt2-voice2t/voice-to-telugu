@@ -24,6 +24,7 @@ describe('Frontend foundation', () => {
         <div id="errorMessage" role="alert"></div>
         <button type="button" id="dismissError">Dismiss</button>
       </section>
+      <script src="app.js" data-edge-function-url="https://example.supabase.co/functions/v1/transcribe-and-translate" data-turnstile-site-key="0x4AAAAAAGtestProductionSiteKey"></script>
     `;
     // app.js must load after the DOM exists (it queries elements at module load).
     VoiceToTelugu = require('../app.js').default || window.VoiceToTelugu;

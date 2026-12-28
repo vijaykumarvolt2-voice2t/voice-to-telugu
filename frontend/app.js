@@ -324,6 +324,32 @@
   }
 
   // ---- File validation ----
+  function audioExtensionForMimeType(mimeType) {
+    const normalized = String(mimeType || '').toLowerCase().split(';')[0].trim();
+    const extensionsByMimeType = {
+      'audio/webm': 'webm',
+      'audio/wav': 'wav',
+      'audio/wave': 'wav',
+      'audio/x-wav': 'wav',
+      'audio/mpeg': 'mp3',
+      'audio/mp3': 'mp3',
+      'audio/mp4': 'mp4',
+      'audio/m4a': 'm4a',
+      'audio/x-m4a': 'm4a',
+      'audio/ogg': 'ogg',
+      'audio/flac': 'flac',
+      'audio/opus': 'opus',
+    };
+    return extensionsByMimeType[normalized] || 'webm';
+  }
+
+  function audioFileNameForBlob(blob) {
+    if (blob && typeof blob.name === 'string' && blob.name.trim()) {
+      return blob.name;
+    }
+    return `recording.${audioExtensionForMimeType(blob && blob.type)}`;
+  }
+
   function validateFile(file) {
     if (!file) {
       return { valid: false, error: 'No file selected.' };
@@ -433,8 +459,9 @@
       return;
     }
 
+    const audioFileName = audioFileNameForBlob(blob);
     const formData = new FormData();
-    formData.append('audio', blob);
+    formData.append('audio', blob, audioFileName);
     formData.append('turnstile_token', token);
 
     let response;
@@ -944,7 +971,10 @@
       retryBtn.style.display = show ? 'inline-block' : 'none';
     },
     CONFIG,
-    validateFile,
+     validateFile,
+     sendAudioForProcessing,
+     audioFileNameForBlob,
+     audioExtensionForMimeType,
     getRecordingTimer: () => (recordingTimer ? recordingTimer.textContent : '00:00'),
     getRecordingStatus: () => (recordingStatus ? recordingStatus.textContent : ''),
     isRecordingNow: () => isRecording,

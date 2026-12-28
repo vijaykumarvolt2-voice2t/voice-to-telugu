@@ -99,4 +99,30 @@ describe('index.html integration', () => {
     expect(body.get('turnstile_token')).toBe('real-page-token');
     expect(body.get('audio')).toBeTruthy();
   });
+
+  test('records audio upload includes a supported filename extension', async () => {
+    const turnstileRendered = [];
+    let nextId = 0;
+    window.turnstile.render = jest.fn((container, options) => {
+      const id = `widget-${++nextId}`;
+      turnstileRendered.push({ id, options });
+      return id;
+    });
+    window.turnstile.execute = jest.fn(() => undefined);
+
+    const blob = new Blob(['fake-audio'], { type: 'audio/webm' });
+    window.VoiceToTelugu.sendAudioForProcessing(blob);
+    await flush();
+    await flush();
+
+    expect(turnstileRendered).toHaveLength(1);
+    turnstileRendered[0].options.callback('recorded-audio-token');
+    await flush();
+    await flush();
+
+    expect(fetchMock).toHaveBeenCalled();
+    const body = fetchMock.mock.calls[fetchMock.mock.calls.length - 1][1].body;
+    expect(body.get('audio').name).toBe('recording.webm');
+  });
+
 });

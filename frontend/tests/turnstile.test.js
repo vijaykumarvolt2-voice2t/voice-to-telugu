@@ -177,6 +177,17 @@ describe('Cloudflare Turnstile integration', () => {
     expect(turnstile.remove).toHaveBeenCalled();
   });
 
+  test('turnstile.render receives an HTMLElement or valid # selector, not a bare ID', async () => {
+    await loadAudio();
+    await startVerification();
+
+    const containerId = latestRender().containerId;
+    const isElement = containerId instanceof window.HTMLElement;
+    const isSelector = typeof containerId === 'string' && containerId.startsWith('#');
+    expect(isElement || isSelector).toBe(true);
+    expect(typeof containerId === 'string' && !containerId.startsWith('#')).toBe(false);
+  });
+
   test('does not treat a token returned by execute() as the verification token', async () => {
     turnstile.execute.mockImplementation((widgetId) => {
       executed.push(widgetId);
@@ -213,12 +224,14 @@ describe('Cloudflare Turnstile integration', () => {
     await loadAudio();
     await startVerification();
 
-    latestOptions()['error-callback']('invalid-input-response');
+    latestOptions()['error-callback']('invalid-domain');
     await flush();
 
     expect(fetchMock).not.toHaveBeenCalled();
     expect(document.querySelector('.error-section').hidden).toBe(false);
     expect(document.getElementById('errorMessage').textContent).toMatch(/verification/i);
+    expect(document.getElementById('errorMessage').textContent).toContain('invalid-domain');
+    expect(document.getElementById('errorMessage').textContent).toContain('site key allows the domain');
     expect(document.getElementById('recordingStatus').textContent).toBe('Idle');
   });
 
@@ -357,5 +370,113 @@ describe('Cloudflare Turnstile integration', () => {
     expect(errorMessage).not.toContain('secret-token-value');
     expect(document.body.textContent).not.toContain('secret-token-value');
     expect(document.body.textContent).not.toContain(SITE_KEY);
+  });
+
+  test('logs backend diagnostics in development with only status and generic code', async () => {
+    const originalNodeEnv = process.env.NODE_ENV;
+    const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+    process.env.NODE_ENV = 'test';
+    try {
+      fetchMock.mockResolvedValueOnce(errorResponse(500, { error: 'main-secret-detail', code: 'server_error' }));
+
+      await loadAudio();
+      await startVerification();
+      await submitToken('main-token-1');
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(logSpy).toHaveBeenCalledWith('[turnstile] backend error', { status: 500, code: 'unknown_backend_error' });
+      const logged = logSpy.mock.calls.map((args) => args.join(' ')).join('\n');
+      expect(logged).not.toContain('main-secret-detail');
+      expect(logged).not.toContain('main-token-1');
+      expect(document.getElementById('errorMessage').textContent).toContain('Backend error (500)');
+    } finally {
+      if (originalNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = originalNodeEnv;
+      logSpy.mockRestore();
+    }
+  });
+
+  test('logs translation retry backend diagnostics in development with safe fields', async () => {
+    const originalNodeEnv = process.env.NODE_ENV;
+    const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+    process.env.NODE_ENV = 'test';
+    try {
+      fetchMock
+        .mockResolvedValueOnce(okResponse({ english_text: 'hello world transcript', roman_telugu_text: 'namaskaram' }))
+        .mockResolvedValueOnce(errorResponse(500, { error: 'retry-secret-detail', code: 'server_error' }));
+
+      await loadAudio();
+      await startVerification();
+      await submitToken('audio-token-1');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      document.getElementById('englishText').value = 'hello world';
+      document.getElementById('retryBtn').click();
+      await flush();
+      latestOptions().callback('retry-token-2');
+      await flush();
+
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(logSpy).toHaveBeenCalledWith('[turnstile] backend error', { status: 500, code: 'unknown_backend_error' });
+      const logged = logSpy.mock.calls.map((args) => args.join(' ')).join('\n');
+      expect(logged).not.toContain('retry-secret-detail');
+      expect(logged).not.toContain('audio-token-1');
+      expect(document.getElementById('errorMessage').textContent).toContain('Translation retry failed (500)');
+    } finally {
+      if (originalNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = originalNodeEnv;
+      logSpy.mockRestore();
+    }
+  });
+
+  test('suppresses backend diagnostics in production for the main request path', async () => {
+    const originalNodeEnv = process.env.NODE_ENV;
+    const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+    process.env.NODE_ENV = 'production';
+    try {
+      fetchMock.mockResolvedValueOnce(errorResponse(500, { error: 'server boom', code: 'server_error' }));
+
+      await loadAudio();
+      await startVerification();
+      await submitToken('main-token-1');
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(logSpy).not.toHaveBeenCalledWith('[turnstile] backend error', expect.anything());
+      expect(document.getElementById('errorMessage').textContent).toContain('Backend error (500): server boom');
+    } finally {
+      if (originalNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = originalNodeEnv;
+      logSpy.mockRestore();
+    }
+  });
+
+  test('suppresses backend diagnostics in production for the translation retry path', async () => {
+    const originalNodeEnv = process.env.NODE_ENV;
+    const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+    process.env.NODE_ENV = 'production';
+    try {
+      fetchMock
+        .mockResolvedValueOnce(okResponse({ english_text: 'hello world transcript', roman_telugu_text: 'namaskaram' }))
+        .mockResolvedValueOnce(errorResponse(500, { error: 'retry server boom', code: 'server_error' }));
+
+      await loadAudio();
+      await startVerification();
+      await submitToken('audio-token-1');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      document.getElementById('englishText').value = 'hello world';
+      document.getElementById('retryBtn').click();
+      await flush();
+      latestOptions().callback('retry-token-2');
+      await flush();
+
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(logSpy).not.toHaveBeenCalledWith('[turnstile] backend error', expect.anything());
+      expect(document.getElementById('errorMessage').textContent).toContain('Translation retry failed (500): retry server boom');
+    } finally {
+      if (originalNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = originalNodeEnv;
+      logSpy.mockRestore();
+    }
   });
 });

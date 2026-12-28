@@ -52,6 +52,28 @@
   const TURNSTILE_TIMEOUT_MS = 30000;
   const RECORDING_TICK_MS = 1000;
 
+  // Development-only diagnostics. The static frontend has no bundler-time
+  // NODE_ENV replacement, so localhost/loopback also counts as development.
+  function isDevelopment() {
+    if (typeof process !== 'undefined' && process.env && process.env.NODE_ENV === 'production') {
+      return false;
+    }
+    if (typeof window !== 'undefined' && window.location) {
+      const host = window.location.hostname;
+      return host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '';
+    }
+    return false;
+  }
+
+  function logBackendDiagnostic(status, code) {
+    if (!isDevelopment()) {
+      return;
+    }
+    const allowed = ['turnstile_invalid', 'turnstile_unavailable'];
+    const sanitizedCode = allowed.includes(code) ? code : 'unknown_backend_error';
+    console.log('[turnstile] backend error', { status, code: sanitizedCode });
+  }
+
   // ---- Duration detection helper ----
   function detectDuration(file) {
     return new Promise((resolve) => {
@@ -438,12 +460,17 @@
 
     if (!response.ok) {
       let detail = '';
+      let code = '';
       try {
         const errBody = await response.json();
         detail = errBody.error || errBody.message || '';
+        code = errBody.code || '';
       } catch {
         detail = response.statusText;
       }
+      // Safe development diagnostic: status and generic error code only.
+      // Never the raw body, the Turnstile token, or any secret.
+      logBackendDiagnostic(response.status, code);
       if (response.status === 401) {
         showError('Verification failed. Please try again with a fresh challenge.');
       } else {
@@ -518,12 +545,17 @@
 
     if (!response.ok) {
       let detail = '';
+      let code = '';
       try {
         const errBody = await response.json();
         detail = errBody.error || errBody.message || '';
+        code = errBody.code || '';
       } catch {
         detail = response.statusText;
       }
+      // Safe development diagnostic: status and generic error code only.
+      // Never the raw body, the Turnstile token, or any secret.
+      logBackendDiagnostic(response.status, code);
       if (response.status === 401) {
         showError('Verification failed. Please try again with a fresh challenge.');
       } else {
@@ -738,7 +770,7 @@
           turnstileWidgetId = null;
 
           const container = ensureTurnstileContainer();
-          const widgetId = turnstile.render(container.id, {
+          const widgetId = turnstile.render(container, {
             sitekey: getTurnstileSiteKey(),
             action: 'transcribe_and_translate',
             execution: 'execute',
@@ -752,11 +784,15 @@
               }
               settle(resolve, token);
             },
-            'error-callback': () => {
+            'error-callback': (code) => {
               if (settled || requestSeq !== turnstileRequestSeq) {
                 return;
               }
-              settle(reject, new Error('Turnstile verification failed'));
+              const error = new Error('Turnstile verification failed');
+              if (typeof code === 'string' && code.length > 0) {
+                error.turnstileCode = code;
+              }
+              settle(reject, error);
             },
             'expired-callback': () => {
               if (settled || requestSeq !== turnstileRequestSeq) {
@@ -808,7 +844,15 @@
     if (/load|initializ/i.test(message)) {
       return 'Could not load the verification widget. Check your connection and try again.';
     }
-    return 'We could not complete verification. Please try again in a moment.';
+    let text = 'We could not complete verification. Please try again in a moment.';
+    const code = error && error.turnstileCode ? String(error.turnstileCode) : '';
+    if (code) {
+      text += ` Cloudflare reported: ${code}.`;
+      if (/invalid-domain|invalid-sitekey/i.test(code)) {
+        text += ' Check that this site key allows the domain where the app is opened.';
+      }
+    }
+    return text;
   }
 
   if (processBtn) {
